@@ -1,0 +1,469 @@
+"""Motor de análise quantitativa, screener multi-mercado e indicadores técnicos."""
+
+from __future__ import annotations
+
+import logging
+from typing import Iterable
+
+import numpy as np
+import pandas as pd
+
+from financas.cambio import baixar_cambios, converter_moeda, fator_cambio
+from financas.config import ConfigAnalise
+from financas.dados import (
+    baixar_precos_yahoo,
+    buscar_infos_paralelo,
+    extrair_campo,
+    tornar_naive,
+)
+from financas.mercados import (
+    FATORES,
+    INDICES_EUA,
+    JANELAS_CORR,
+    MERCADOS,
+    MOEDA_BENCHMARK,
+    MOEDAS_SUPORTADAS,
+    PARES_USD,
+    RF_FONTES,
+    SMAS,
+    SUFIXOS,
+    listar_mercados,
+    mercado_da_moeda,
+    mercado_por_simbolo,
+    normalizar_moeda,
+)
+from financas.taxas import converter_taxa, taxa_da_moeda
+
+logger = logging.getLogger(__name__)
+
+
+class AnalistaQuantitativo:
+    """Screener quantitativo multi-mercado: risco/retorno, indicadores técnicos e fundamentos.
+
+    Desacoplado da camada de apresentação (Plotly/display): todos os gráficos ficam em
+    `financas.graficos`.
+    """
+
+    MERCADOS = MERCADOS
+    SUFIXOS = SUFIXOS
+    INDICES_EUA = INDICES_EUA
+    MOEDA_BENCHMARK = MOEDA_BENCHMARK
+    PARES_USD = PARES_USD
+    MOEDAS_SUPORTADAS = MOEDAS_SUPORTADAS
+    RF_FONTES = RF_FONTES
+    _FATORES = FATORES
+    _SMAS = SMAS
+    _JANELAS_CORR = JANELAS_CORR
+
+    def __init__(
+        self,
+        tickers: Iterable[str],
+        periodo: str = "3y",
+        intervalo: str = "1wk",
+        rsi_janela: int = 14,
+        moeda_base: str = "auto",
+        moedas: dict[str, str] | None = None,
+        taxas_livres_manuais: dict[str, float] | None = None,
+    ) -> None:
+        cfg = ConfigAnalise(
+            tickers=list(tickers),
+            periodo=periodo,
+            intervalo=intervalo,
+            rsi_janela=rsi_janela,
+            moeda_base=moeda_base,
+            moedas=moedas or {},
+            taxas_livres_manuais=taxas_livres_manuais or {},
+        )
+        self.config = cfg
+        self.tickers: list[str] = list(cfg.tickers)
+        self.periodo: str = cfg.periodo
+        self.intervalo: str = cfg.intervalo
+        self.rsi_janela: int = cfg.rsi_janela
+        self.fator: int = FATORES[self.intervalo]
+        self.sma_curta, self.sma_longa = SMAS[self.intervalo]
+        self.moeda_base: str = cfg.moeda_base
+        self.moeda_efetiva: str = "local"
+        self.moedas_manuais: dict[str, str] = dict(cfg.moedas)
+        self.taxas_manuais: dict[str, float] = dict(cfg.taxas_livres_manuais)
+
+        self.mercado_de: dict[str, str] = {}
+        self.moeda_de: dict[str, str] = {}
+        self.escala_de: dict[str, float] = {}
+        self._infos: dict[str, dict] = {}
+        self.rf_sem_taxa: list[str] = []
+
+        self.dados_precos = pd.DataFrame()
+        self.dados_abertura = pd.DataFrame()
+        self.precos_nativos = pd.DataFrame()
+        self.abertura_nativa = pd.DataFrame()
+        self.precos_benchmarks = pd.DataFrame()
+        self.retornos = pd.DataFrame()
+        self.dados_fundamentos = pd.DataFrame()
+        self.taxas_livres = pd.DataFrame()
+        self.screener = pd.DataFrame()
+
+    @classmethod
+    def de_config(cls, cfg: ConfigAnalise) -> AnalistaQuantitativo:
+        """Instancia `AnalistaQuantitativo` a partir de um objeto `ConfigAnalise`."""
+        return cls(
+            tickers=cfg.tickers,
+            periodo=cfg.periodo,
+            intervalo=cfg.intervalo,
+            rsi_janela=cfg.rsi_janela,
+            moeda_base=cfg.moeda_base,
+            moedas=cfg.moedas,
+            taxas_livres_manuais=cfg.taxas_livres_manuais,
+        )
+
+    @staticmethod
+    def listar_mercados() -> pd.DataFrame:
+        return listar_mercados()
+
+    @staticmethod
+    def _mercado_por_simbolo(ticker: str) -> str | None:
+        return mercado_por_simbolo(ticker)
+
+    @staticmethod
+    def _mercado_da_moeda(moeda: str) -> str:
+        return mercado_da_moeda(moeda)
+
+    @staticmethod
+    def _normalizar_moeda(codigo: str) -> tuple[str, float]:
+        return normalizar_moeda(codigo)
+
+    @staticmethod
+    def _converter_taxa(taxa_anual: float, periodos_por_ano: int) -> float:
+        return converter_taxa(taxa_anual, periodos_por_ano)
+
+    @staticmethod
+    def _num(valor) -> float:
+        try:
+            return float(valor)
+        except (TypeError, ValueError):
+            return np.nan
+
+    def moeda_nativa(self, ticker: str) -> str:
+        return self.moeda_de.get(ticker, "USD")
+
+    def benchmark_de(self, ticker: str) -> str:
+        return self.MERCADOS[self.mercado_de[ticker]][1]
+
+    def moeda_taxa(self, ticker: str) -> str:
+        return self.moeda_de[ticker] if self.moeda_efetiva == "local" else self.moeda_efetiva
+
+    def rotulo_moeda(self) -> str:
+        return "moeda original de cada ativo" if self.moeda_efetiva == "local" else self.moeda_efetiva
+
+    # ------------------------------------------------------------------
+    # Classificação, câmbio, taxas e extração
+    # ------------------------------------------------------------------
+    def _classificar_ativos(self) -> None:
+        """Descobre mercado, moeda e escala de cada ticker em paralelo."""
+        self.mercado_de, self.moeda_de, self.escala_de, self._infos = {}, {}, {}, {}
+        infos_paralelos = buscar_infos_paralelo(self.tickers)
+
+        for t in self.tickers:
+            info = infos_paralelos.get(t, {})
+            self._infos[t] = info
+            mk = mercado_por_simbolo(t)
+            codigo = self.moedas_manuais.get(t) or info.get("currency")
+            if codigo:
+                moeda, escala = normalizar_moeda(codigo)
+            elif mk is not None:
+                moeda, escala = self.MERCADOS[mk][0], (0.01 if mk == "GB" else 1.0)
+                if mk == "GB":
+                    logger.warning(
+                        "%s: Yahoo não informou a moeda; assumindo pence (GBp). "
+                        "Se estiver em libras, use moedas={'%s': 'GBP'}.",
+                        t,
+                        t,
+                    )
+            else:
+                moeda, escala = "USD", 1.0
+                logger.warning(
+                    "%s: mercado não reconhecido; assumindo USD. "
+                    "Se for outra moeda, use moedas={'%s': 'EUR'}.",
+                    t,
+                    t,
+                )
+            if mk is None:
+                mk = mercado_da_moeda(moeda)
+            self.mercado_de[t], self.moeda_de[t], self.escala_de[t] = mk, moeda, escala
+            extra = " (subunidade convertida)" if escala != 1.0 else ""
+            logger.info(
+                "   %s: %s | moeda %s%s | benchmark %s",
+                t,
+                self.MERCADOS[mk][2],
+                moeda,
+                extra,
+                self.MERCADOS[mk][1],
+            )
+
+    def obter_taxas_livres(self) -> None:
+        """Monta a taxa livre de risco (por barra) de cada ticker, na moeda adequada."""
+        indice = self.dados_precos.index
+        fim = pd.Timestamp.today().normalize()
+        self.rf_sem_taxa = []
+        series: dict[str, pd.Series] = {}
+
+        for moeda in sorted({self.moeda_taxa(t) for t in self.tickers}):
+            serie, desc, sem_taxa = taxa_da_moeda(
+                moeda=moeda,
+                indice=indice,
+                fim=fim,
+                fator=self.fator,
+                taxas_manuais=self.taxas_manuais,
+            )
+            if sem_taxa:
+                self.rf_sem_taxa.append(moeda)
+            series[moeda] = serie
+            serie_ret = serie.iloc[1:] if len(serie) > 1 else serie
+            media = (1.0 + serie_ret).prod() ** (self.fator / max(1, len(serie_ret))) - 1.0
+            logger.info("   %s: %s | média %.2f%% a.a. no período", moeda, desc, media * 100.0)
+
+        self.taxas_livres = pd.DataFrame({t: series[self.moeda_taxa(t)] for t in self.tickers})
+
+    def extrair_dados(self) -> None:
+        """Baixa preços (ativos + benchmarks + câmbio), fundamentos e taxas livres de risco."""
+        logger.info("Identificando mercado e moeda de cada ativo...")
+        self._classificar_ativos()
+
+        benchmarks: list[str] = []
+        for t in self.tickers:
+            mk = self.mercado_de[t]
+            bench = self.MERCADOS[mk][1]
+            self.moeda_de.setdefault(bench, self.MOEDA_BENCHMARK.get(bench, self.MERCADOS[mk][0]))
+            if bench not in benchmarks:
+                benchmarks.append(bench)
+
+        simbolos = list(dict.fromkeys(self.tickers + benchmarks))
+        brutos = baixar_precos_yahoo(simbolos, period=self.periodo, interval=self.intervalo)
+
+        precos = tornar_naive(extrair_campo(brutos, "Close", simbolos)).dropna(axis="columns", how="all")
+        abertura = tornar_naive(extrair_campo(brutos, "Open", simbolos))
+
+        faltando = [t for t in self.tickers if t not in precos.columns]
+        if faltando:
+            logger.warning("Sem dados para: %s (verifique o ticker e o sufixo)", ", ".join(faltando))
+        self.tickers = [t for t in self.tickers if t in precos.columns]
+        if not self.tickers:
+            raise ValueError("Nenhum ticker válido foi encontrado.")
+
+        abertura = abertura.reindex(index=precos.index, columns=precos.columns)
+        abertura = abertura.where(abertura > 0).fillna(precos.ffill(limit=2).shift(1)).fillna(precos)
+        abertura = abertura.where(precos.notna())
+
+        escala = pd.Series({c: self.escala_de.get(c, 1.0) for c in precos.columns})
+        precos, abertura = precos * escala, abertura * escala
+
+        bench_cols = [b for b in benchmarks if b in precos.columns]
+        nat_p, nat_a, nat_b = precos[self.tickers], abertura[self.tickers], precos[bench_cols]
+
+        moedas = {self.moeda_de[t] for t in self.tickers}
+        if self.moeda_base == "auto":
+            base = ("BRL" if "BRL" in moedas else "USD") if len(moedas) > 1 else "local"
+        else:
+            base = self.moeda_base
+
+        tickers_ok, bench_ok = list(self.tickers), list(bench_cols)
+        precos_base, abertura_base, bench_base = nat_p.copy(), nat_a.copy(), nat_b.copy()
+        usd_c: dict[str, pd.Series] = {}
+
+        if base != "local" and {self.moeda_de[c] for c in tickers_ok + bench_ok} - {base}:
+            try:
+                usadas = {self.moeda_de[c] for c in tickers_ok + bench_ok} | {base}
+                usd_c, usd_a, falhas = baixar_cambios(usadas, periodo=self.periodo, intervalo=self.intervalo)
+                if base in falhas:
+                    raise ValueError(f"sem câmbio para a moeda base {base}")
+                sem_cambio = [t for t in tickers_ok if self.moeda_de[t] in falhas]
+                if sem_cambio:
+                    logger.warning(
+                        "Sem câmbio para %s: excluídos %s.",
+                        sorted({self.moeda_de[t] for t in sem_cambio}),
+                        ", ".join(sem_cambio),
+                    )
+                novos_t = [t for t in tickers_ok if t not in sem_cambio]
+                if not novos_t:
+                    raise ValueError("nenhum ativo com câmbio disponível")
+                novos_b = [b for b in bench_ok if self.moeda_de[b] not in falhas]
+                precos_base = converter_moeda(nat_p[novos_t], self.moeda_de, usd_c, base)
+                abertura_base = converter_moeda(nat_a[novos_t], self.moeda_de, usd_a, base)
+                bench_base = converter_moeda(nat_b[novos_b], self.moeda_de, usd_c, base)
+                tickers_ok, bench_ok = novos_t, novos_b
+                logger.info("   Câmbio aplicado (via USD): retornos, risco e Market Cap em %s.", base)
+            except Exception as exc:
+                logger.warning("Não foi possível converter para %s (%s). Seguindo sem conversão.", base, exc)
+                base = "local"
+
+        self.moeda_efetiva = base
+        if base == "local" and len({self.moeda_de[t] for t in tickers_ok}) > 1:
+            logger.warning(
+                "Carteira com moedas diferentes e SEM conversão: retornos em moedas distintas não são comparáveis."
+            )
+
+        self.tickers = tickers_ok
+        self.precos_nativos = nat_p[tickers_ok].ffill(limit=2)
+        self.abertura_nativa = nat_a[tickers_ok].ffill(limit=2)
+        self.dados_precos = precos_base.ffill(limit=2)
+        self.dados_abertura = abertura_base.ffill(limit=2)
+        self.precos_benchmarks = bench_base.ffill(limit=2)
+        self.retornos = self.dados_precos.pct_change(fill_method=None).iloc[1:].dropna(how="all")
+
+        logger.info("Montando dados fundamentalistas...")
+        fundamentos = {}
+        for ticker in self.tickers:
+            info = self._infos.get(ticker, {})
+            roe = self._num(info.get("returnOnEquity"))
+            mcap_orig = self._num(info.get("marketCap"))
+            moeda_mcap_raw = info.get("financialCurrency") or info.get("currency") or self.moeda_de[ticker]
+            moeda_mcap, _ = normalizar_moeda(moeda_mcap_raw)
+            fator_mcap = 1.0
+            if self.moeda_efetiva != "local" and moeda_mcap != self.moeda_efetiva and not np.isnan(mcap_orig):
+                if moeda_mcap in usd_c or moeda_mcap == "USD":
+                    serie_fator = fator_cambio(moeda_mcap, self.moeda_efetiva, usd_c, self.dados_precos.index).dropna()
+                    if not serie_fator.empty:
+                        fator_mcap = float(serie_fator.iloc[-1])
+                elif self.moeda_de[ticker] in usd_c or self.moeda_de[ticker] == "USD":
+                    serie_fator = fator_cambio(
+                        self.moeda_de[ticker], self.moeda_efetiva, usd_c, self.dados_precos.index
+                    ).dropna()
+                    if not serie_fator.empty:
+                        fator_mcap = float(serie_fator.iloc[-1])
+
+            fundamentos[ticker] = {
+                "Moeda_Orig": self.moeda_de[ticker],
+                "Volume_Medio": self._num(info.get("averageVolume", info.get("volume"))),
+                "Market_Cap_Bi": (mcap_orig * fator_mcap) / 1e9 if not np.isnan(mcap_orig) else np.nan,
+                "PE": self._num(info.get("trailingPE", info.get("forwardPE"))),
+                "PB": self._num(info.get("priceToBook")),
+                "ROE_%": roe * 100.0 if not np.isnan(roe) else np.nan,
+            }
+        self.dados_fundamentos = pd.DataFrame.from_dict(fundamentos, orient="index")
+
+        logger.info("Obtendo taxas livres de risco...")
+        self.obter_taxas_livres()
+
+    # ------------------------------------------------------------------
+    # Indicadores técnicos e estatísticos
+    # ------------------------------------------------------------------
+    @staticmethod
+    def calcular_rsi(precos: pd.Series, janela: int = 14) -> pd.Series:
+        """RSI de Wilder (0 a 100). Série só de alta -> 100; série constante -> NaN sem erro."""
+        delta = precos.diff()
+        ganho = delta.clip(lower=0)
+        perda = -delta.clip(upper=0)
+        media_ganho = ganho.ewm(alpha=1.0 / janela, min_periods=janela, adjust=False).mean()
+        media_perda = perda.ewm(alpha=1.0 / janela, min_periods=janela, adjust=False).mean()
+        rs = media_ganho / media_perda.replace(0, np.nan)
+        rsi = 100.0 - 100.0 / (1.0 + rs)
+        return rsi.where(~((media_perda == 0) & (media_ganho > 0)), 100.0)
+
+    @staticmethod
+    def calcular_drawdown(precos: pd.DataFrame | pd.Series) -> pd.DataFrame | pd.Series:
+        """Série de drawdown (fração negativa) a partir dos preços."""
+        return precos / precos.cummax() - 1.0
+
+    def _retorno_e_cagr(self, precos: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
+        total, cagr = {}, {}
+        for t in precos.columns:
+            s = precos[t].dropna()
+            if len(s) < 2:
+                total[t] = cagr[t] = np.nan
+                continue
+            total[t] = s.iloc[-1] / s.iloc[0] - 1.0
+            anos = (s.index[-1] - s.index[0]).days / 365.25
+            cagr[t] = (1.0 + total[t]) ** (1.0 / anos) - 1.0 if anos > 0 and total[t] > -1.0 else np.nan
+        return pd.Series(total), pd.Series(cagr)
+
+    def _betas(self, retornos_ativos: pd.DataFrame) -> pd.Series:
+        betas = {}
+        retornos_bench = self.precos_benchmarks.pct_change(fill_method=None)
+        for t in retornos_ativos.columns:
+            b = self.benchmark_de(t)
+            if b not in retornos_bench.columns or b == t:
+                betas[t] = np.nan
+                continue
+            par = pd.concat([retornos_ativos[t], retornos_bench[b]], axis=1, keys=["a", "b"]).dropna()
+            var_b = par["b"].var() if len(par) >= 10 else np.nan
+            betas[t] = par["a"].cov(par["b"]) / var_b if (len(par) >= 10 and var_b and var_b > 0) else np.nan
+        return pd.Series(betas)
+
+    def _tendencia(self, precos: pd.DataFrame) -> pd.Series:
+        resultado = {}
+        for t in precos.columns:
+            s = precos[t].dropna()
+            curta = s.rolling(self.sma_curta).mean().iloc[-1] if len(s) else np.nan
+            longa = s.rolling(self.sma_longa).mean().iloc[-1] if len(s) else np.nan
+            if np.isnan(longa) or np.isnan(curta):
+                resultado[t] = "N/D (poucos dados)"
+            elif s.iloc[-1] > longa and curta > longa:
+                resultado[t] = "Alta"
+            elif s.iloc[-1] < longa and curta < longa:
+                resultado[t] = "Baixa"
+            else:
+                resultado[t] = "Indefinida"
+        return pd.Series(resultado)
+
+    @staticmethod
+    def _sinal_rsi(valor: float) -> str:
+        if np.isnan(valor):
+            return "N/D"
+        if valor >= 70:
+            return "Sobrecomprado"
+        if valor <= 30:
+            return "Sobrevendido"
+        return "Neutro"
+
+    def processar_screener(self) -> pd.DataFrame:
+        """Calcula todas as métricas e monta a tabela do screener ordenada por Sharpe."""
+        precos = self.dados_precos
+        nativos = self.precos_nativos
+        r = self.retornos
+
+        rf = self.taxas_livres.reindex(r.index).ffill().fillna(0.0)[list(r.columns)]
+        excesso = r - rf
+        desvio = excesso.std().where(lambda x: x > 1e-12, np.nan)
+        sharpe = excesso.mean() / desvio * np.sqrt(self.fator)
+
+        desvio_negativo = np.sqrt((excesso.clip(upper=0) ** 2).mean()).where(lambda x: x > 1e-12, np.nan)
+        sortino = excesso.mean() / desvio_negativo * np.sqrt(self.fator)
+
+        volatilidade = r.std() * np.sqrt(self.fator)
+        max_dd = self.calcular_drawdown(precos).min()
+        retorno_total, cagr = self._retorno_e_cagr(precos)
+        beta = self._betas(r)
+
+        rsi_atual = pd.Series(
+            {
+                t: self.calcular_rsi(nativos[t].dropna(), self.rsi_janela).iloc[-1]
+                if nativos[t].dropna().size > self.rsi_janela
+                else np.nan
+                for t in nativos.columns
+            }
+        )
+
+        base = pd.DataFrame(
+            {
+                "Retorno_Periodo_%": retorno_total * 100.0,
+                "CAGR_%": cagr * 100.0,
+                "Volatilidade_%": volatilidade * 100.0,
+                "Sharpe": sharpe,
+                "Sortino": sortino,
+                "Max_Drawdown_%": max_dd * 100.0,
+                "Beta": beta,
+                "RSI": rsi_atual,
+                "Sinal_RSI": rsi_atual.map(self._sinal_rsi),
+                "Tendencia": self._tendencia(nativos),
+            }
+        )
+
+        self.screener = (
+            base.join(self.dados_fundamentos)
+            .sort_values(by="Sharpe", ascending=False)
+            .round(2)
+        )
+
+        if len(r) < 52 and self.intervalo == "1wk":
+            logger.warning("Menos de 1 ano de dados semanais: Sharpe, Sortino e Beta ficam pouco confiáveis.")
+
+        return self.screener

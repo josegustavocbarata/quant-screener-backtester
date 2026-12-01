@@ -1,0 +1,17 @@
+analise:
+  tickers:
+    - AAPL
+    - MSFT
+    - PETR4.SA
+  periodo: "5y"
+  intervalo: "1wk"
+  rsi_janela: 14
+  moeda_base: "auto"
+  moedas: {}
+  taxas_livres_manuais: {}
+
+backtest:
+  estrategia: "sma_rsi"
+  custo: 0.001
+  caixa_rende_rf: true
+  execucao: "abertura"

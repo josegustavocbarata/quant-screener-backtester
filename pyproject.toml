@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "financas"
+version = "4.0.0"
+description = "Screener quantitativo multi-mercado e motor de backtest (SMA, RSI e SMA+RSI)."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "plotly>=5.18",
+    "requests>=2.31",
+    "urllib3>=2.0",
+    "yfinance>=0.2.40",
+]
+
+[project.optional-dependencies]
+yaml = ["pyyaml>=6.0"]
+dev = [
+    "nbstripout>=0.7",
+    "pre-commit>=3.6",
+    "pytest>=8.0",
+    "pyyaml>=6.0",
+    "ruff>=0.4",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "network: testes que acessam internet (Yahoo Finance, BCB ou FRED); fora do CI padrão.",
+]
+
+[tool.ruff]
+line-length = 105
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
