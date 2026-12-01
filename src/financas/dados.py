@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import logging
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
 import requests

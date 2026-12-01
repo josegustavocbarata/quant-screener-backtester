@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 
 from financas.analista import AnalistaQuantitativo
-from financas.config import ConfigBacktest, ESTRATEGIAS_VALIDAS
+from financas.config import ESTRATEGIAS_VALIDAS, ConfigBacktest
 
 logger = logging.getLogger(__name__)
 
