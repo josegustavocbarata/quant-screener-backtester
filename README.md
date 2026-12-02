@@ -1,6 +1,6 @@
 # Projeto Finanças (`financas`)
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/josegustavocbarata/projeto_financas/blob/main/notebooks/demo.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/josegustavocbarata/quant-screener-backtester/blob/main/notebooks/demo.ipynb)
 
 Screener quantitativo multi-mercado e motor de backtest em Python para ações brasileiras e internacionais. Calcula métricas de risco/retorno ajustadas por câmbio e taxa livre de risco histórica (CDI, T-Bill e FRED) e compara estratégias técnicas (`SMA`, `RSI`, `SMA+RSI`) contra *Buy & Hold* sem *look-ahead bias*.
 
