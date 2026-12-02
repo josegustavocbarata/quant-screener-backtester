@@ -124,7 +124,7 @@ def grafico_correlacao_movel(analista: AnalistaQuantitativo, a1: str, a2: str) -
     return fig
 
 
-def gerar_dashboard(analista: AnalistaQuantitativo, exibir: bool = True) -> dict[str, go.Figure]:
+def gerar_dashboard(analista: AnalistaQuantitativo, exibir: bool = True) -> dict[str, go.Figure] | None:
     """Monta todas as figuras do dashboard quantitativo (e opcionalmente as exibe)."""
     figs: dict[str, go.Figure] = {}
     ordenados = list(analista.screener.index)
@@ -145,10 +145,10 @@ def gerar_dashboard(analista: AnalistaQuantitativo, exibir: bool = True) -> dict
         figs[f"ativo_{ticker}"] = grafico_ativo(analista, ticker)
 
    if exibir:
-       for fig in figuras.values():
+       for fig in figs.values():
            fig.show()
        return None
-   return figuras
+   return figs
 
 
 def grafico_backtest(bt: Backtester, ticker: str) -> go.Figure:
