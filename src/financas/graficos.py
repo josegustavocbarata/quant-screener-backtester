@@ -144,11 +144,11 @@ def gerar_dashboard(analista: AnalistaQuantitativo, exibir: bool = True) -> dict
     for ticker in ordenados:
         figs[f"ativo_{ticker}"] = grafico_ativo(analista, ticker)
 
-   if exibir:
-       for fig in figs.values():
-           fig.show()
-       return None
-   return figs
+    if exibir:
+        for fig in figs.values():
+            fig.show()
+        return None
+    return figs
 
 
 def grafico_backtest(bt: Backtester, ticker: str) -> go.Figure:
