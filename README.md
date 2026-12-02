@@ -9,6 +9,8 @@ Screener quantitativo multi-mercado e motor de backtest em Python para ações b
 ## Instalação e Uso Rápido
 
 ```bash
+git clone https://github.com/josegustavocbarata/quant-screener-backtester.git
+cd quant-screener-backtester
 pip install -e ".[dev]"
 ```
 
