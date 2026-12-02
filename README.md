@@ -1,4 +1,4 @@
-# Quant-Screener-Backtester (`projeto acerca de financas`)
+# Quant-Screener-Backtester 
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/josegustavocbarata/quant-screener-backtester/blob/main/notebooks/demo.ipynb)
 
