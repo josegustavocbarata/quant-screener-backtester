@@ -161,6 +161,8 @@ def test_stop_loss_fixo_intrabarra_e_cooldown():
     # Em idx[9] reentra a 125 e fecha em 130
     assert np.isclose(res["compras"].loc[idx[9]], 125.0, atol=1e-12)
     assert np.isclose(res["estrategia"].loc[idx[9]], 130.0 / 125.0 - 1.0, atol=1e-12)
+    # 7 barras na janela (idx[3..9]): investido apenas em idx[4] e idx[9] (barra do stop idx[5] zera posição)
+    assert np.isclose(res["tempo_investido"], 2.0 / 7.0, atol=1e-12)
 
 
 def test_stop_loss_gap_abertura_abaixo_do_gatilho():
@@ -394,6 +396,42 @@ def test_ir_compensacao_prejuizo_e_isencao_mensal():
     equity_is = 15_000.0 * (1.0 + res_is["estrategia"]).prod()
     assert np.isclose(equity_is, 21_825.0, atol=1e-9)
 
+    # 2b) Prejuízo no mesmo mês de um lucro isento anterior (estourando o limite mensal de vendas)
+    # não deve cobrar IR na operação encerrada no prejuízo.
+    idx_pm = pd.to_datetime(
+        [
+            "2025-01-02",
+            "2025-01-03",
+            "2025-01-06",  # inicio (pos=0)
+            "2025-01-07",  # sinal compra 1 (110 > 100)
+            "2025-01-08",  # compra 1 a 100; fecha 105 (< 110 -> pos=0)
+            "2025-01-09",  # vende 1 a 120 (venda=18_000 <= 20_000 -> lucro +3_000 isento); fecha 120 (> 105 -> pos=1)
+            "2025-01-10",  # compra 2 a 120; fecha 115 (< 120 -> pos=0)
+            "2025-01-13",  # vende 2 a 108 (venda=16_200, mês=34_200 > 20_000, prejuízo -1_800 -> IR=0)
+        ]
+    )
+    close_pm = pd.Series([100.0, 100.0, 100.0, 110.0, 105.0, 120.0, 115.0, 108.0], index=idx_pm)
+    abert_pm = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0, 120.0, 120.0, 108.0], index=idx_pm)
+    a_pm = _analista_sintetico(close_pm, abert_pm, intervalo="1d")
+    a_pm.rsi_janela = 2
+    bt_pm = Backtester(
+        a_pm,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        capital_inicial=15_000.0,
+        aliquota_ir=0.15,
+        isencao_mensal_ir=20_000.0,
+    )
+    res_pm = bt_pm._rodar_ativo("TEST", min_barras=3)
+    assert res_pm is not None
+    assert np.isclose(res_pm["ir_pago"], 0.0, atol=1e-9)
+    equity_pm = 15_000.0 * (1.0 + res_pm["estrategia"]).prod()
+    assert np.isclose(equity_pm, 16_200.0, atol=1e-9)
+
     # 3) Múltiplos stops simultâneos: saída ocorre no maior gatilho ativo
     idx_m = pd.date_range("2025-01-06", periods=8, freq="W-MON")
     close_m = pd.Series([100.0, 100.0, 100.0, 110.0, 120.0, 125.0, 130.0, 135.0], index=idx_m)
@@ -458,6 +496,68 @@ def test_compatibilidade_colunas_stops_ir_e_equivalencia_vetorizado():
     )
     assert "Stops" in df_comp.columns
     assert "IR_Pago" in df_comp.columns
+
+
+def test_carteira_soma_ir_pago_dos_ativos():
+    idx = pd.to_datetime(
+        [
+            "2025-01-02",
+            "2025-01-03",
+            "2025-01-06",  # inicio (pos=0)
+            "2025-01-07",  # sinal compra (close > 100)
+            "2025-01-08",  # compra na abertura a 100; fecha abaixo do anterior -> pos=0
+            "2025-01-09",  # vende na abertura com lucro (AAA: 120 -> IR 3_000; BBB: 110 -> IR 1_500)
+            "2025-01-10",
+        ]
+    )
+    close_df = pd.DataFrame(
+        {
+            "AAA": [100.0, 100.0, 100.0, 110.0, 105.0, 105.0, 105.0],
+            "BBB": [100.0, 100.0, 100.0, 108.0, 104.0, 104.0, 104.0],
+        },
+        index=idx,
+    )
+    abert_df = pd.DataFrame(
+        {
+            "AAA": [100.0, 100.0, 100.0, 100.0, 100.0, 120.0, 105.0],
+            "BBB": [100.0, 100.0, 100.0, 100.0, 100.0, 110.0, 104.0],
+        },
+        index=idx,
+    )
+    a = AnalistaQuantitativo(["AAA", "BBB"], periodo="3y", intervalo="1d", moeda_base="USD")
+    a.moeda_efetiva = "USD"
+    a.mercado_de = {"AAA": "US", "BBB": "US"}
+    a.moeda_de = {"AAA": "USD", "BBB": "USD"}
+    a.escala_de = {"AAA": 1.0, "BBB": 1.0}
+    a.dados_precos = close_df
+    a.dados_abertura = abert_df
+    a.precos_nativos = close_df.copy()
+    a.abertura_nativa = abert_df.copy()
+    a.taxas_livres = pd.DataFrame(0.0, index=idx, columns=["AAA", "BBB"])
+    a.rsi_janela = 2
+
+    bt = Backtester(
+        a,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        capital_inicial=100_000.0,
+        aliquota_ir=0.15,
+        isencao_mensal_ir=0.0,
+    )
+    df = bt.executar(min_barras=3)
+    assert "CARTEIRA (peso igual)" in df.index
+    assert np.isclose(df.loc["AAA", "IR_Pago"], 3_000.0, atol=1e-9)
+    assert np.isclose(df.loc["BBB", "IR_Pago"], 1_500.0, atol=1e-9)
+    assert np.isclose(
+        df.loc["CARTEIRA (peso igual)", "IR_Pago"],
+        sum(r["ir_pago"] for r in bt.resultados.values()),
+        atol=1e-9,
+    )
+    assert np.isclose(df.loc["CARTEIRA (peso igual)", "IR_Pago"], 4_500.0, atol=1e-9)
 
 
 @pytest.mark.network

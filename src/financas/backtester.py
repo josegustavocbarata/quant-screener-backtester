@@ -391,11 +391,6 @@ class Backtester:
 
                 if lucro_op < 0.0:
                     prejuizo_acumulado += -lucro_op
-                    if not isento_agora and lucro_isento_mes.get(mes, 0.0) > 0.0:
-                        pendente_mes = lucro_isento_mes.pop(mes, 0.0)
-                        compensado = min(prejuizo_acumulado, pendente_mes)
-                        prejuizo_acumulado -= compensado
-                        ir_op = (pendente_mes - compensado) * self.aliquota_ir
                 elif lucro_op > 0.0:
                     if isento_agora:
                         lucro_isento_mes[mes] = lucro_isento_mes.get(mes, 0.0) + lucro_op
@@ -494,7 +489,7 @@ class Backtester:
                 shares = 0.0
                 cooldown = True
                 stops += 1
-                investido_vals[j] = 1.0
+                investido_vals[j] = 0.0
             else:
                 equity = shares * b_t
                 pico_trade = max(pico_trade, max_n)
@@ -752,7 +747,7 @@ class Backtester:
                     "Win_Rate_%": np.nan,
                     "Payoff": np.nan,
                     "Tempo_Investido_%": np.nan,
-                    "IR_Pago": np.nan,
+                    "IR_Pago": sum(r["ir_pago"] for r in self.resultados.values()),
                     "Melhor_por_Sharpe": (
                         "Estratégia"
                         if (not np.isnan(e["sharpe"]) and (np.isnan(b["sharpe"]) or e["sharpe"] > b["sharpe"]))
