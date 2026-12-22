@@ -6,9 +6,18 @@ import pytest
 
 from financas.analista import AnalistaQuantitativo
 from financas.backtester import Backtester
+from financas.config import ConfigBacktest
 
 
-def _analista_sintetico(fecho, abertura=None, ticker="TEST", intervalo="1wk"):
+def _analista_sintetico(
+    fecho,
+    abertura=None,
+    maxima=None,
+    minima=None,
+    volume=None,
+    ticker="TEST",
+    intervalo="1wk",
+):
     idx = fecho.index
     if abertura is None:
         abertura = fecho.copy()
@@ -21,6 +30,14 @@ def _analista_sintetico(fecho, abertura=None, ticker="TEST", intervalo="1wk"):
     a.dados_abertura = pd.DataFrame({ticker: abertura}, index=idx)
     a.precos_nativos = a.dados_precos.copy()
     a.abertura_nativa = a.dados_abertura.copy()
+    if maxima is not None:
+        a.dados_maxima = pd.DataFrame({ticker: maxima}, index=idx)
+        a.maxima_nativa = a.dados_maxima.copy()
+    if minima is not None:
+        a.dados_minima = pd.DataFrame({ticker: minima}, index=idx)
+        a.minima_nativa = a.dados_minima.copy()
+    if volume is not None:
+        a.dados_volume = pd.DataFrame({ticker: volume}, index=idx)
     a.taxas_livres = pd.DataFrame({ticker: pd.Series(0.0, index=idx)}, index=idx)
     return a
 
@@ -105,6 +122,342 @@ def test_sanidade_posicao_sempre_1_coincide_com_buy_and_hold():
     res = bt._rodar_ativo("TEST")
     assert res is not None
     pd.testing.assert_series_equal(res["estrategia"], res["bh"], check_names=False)
+
+
+def test_stop_loss_fixo_intrabarra_e_cooldown():
+    idx = pd.date_range("2025-01-06", periods=10, freq="W-MON")
+    # sma_curta=1, sma_longa=2 => pos=1 sempre que close[k] > close[k-1]
+    close = pd.Series([100.0, 100.0, 100.0, 110.0, 112.0, 115.0, 120.0, 118.0, 125.0, 130.0], index=idx)
+    abert = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0, 112.0, 115.0, 120.0, 118.0, 125.0], index=idx)
+    maxima = pd.Series([100.0, 100.0, 100.0, 110.0, 112.0, 115.0, 120.0, 120.0, 125.0, 130.0], index=idx)
+    minima = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0, 85.0, 115.0, 118.0, 118.0, 125.0], index=idx)
+
+    a = _analista_sintetico(close, abert, maxima, minima)
+    a.rsi_janela = 2
+    bt = Backtester(
+        a,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        stop_loss=0.10,
+    )
+    res = bt._rodar_ativo("TEST", min_barras=3)
+    assert res is not None
+
+    # Compra em idx[4] a 100 (gatilho=90). Em idx[5] abre a 112 e cai intrabarra a 85 -> sai em 90.
+    assert res["stops"] == 1
+    assert res["trades"] == 2
+    assert np.isclose(res["vendas"].loc[idx[5]], 90.0, atol=1e-12)
+    assert np.isclose(res["estrategia"].loc[idx[4]], 112.0 / 100.0 - 1.0, atol=1e-12)
+    assert np.isclose(res["estrategia"].loc[idx[5]], 90.0 / 112.0 - 1.0, atol=1e-12)
+    # Em idx[6] e idx[7] sinal ainda é 1 -> cool-down mantém em caixa (retorno 0)
+    assert np.isclose(res["estrategia"].loc[idx[6]], 0.0, atol=1e-12)
+    assert np.isclose(res["estrategia"].loc[idx[7]], 0.0, atol=1e-12)
+    # Em idx[7] close 118 < 120 fecha sinal (pos=0) -> idx[8] limpa cool-down e gera novo sinal
+    assert np.isclose(res["estrategia"].loc[idx[8]], 0.0, atol=1e-12)
+    # Em idx[9] reentra a 125 e fecha em 130
+    assert np.isclose(res["compras"].loc[idx[9]], 125.0, atol=1e-12)
+    assert np.isclose(res["estrategia"].loc[idx[9]], 130.0 / 125.0 - 1.0, atol=1e-12)
+
+
+def test_stop_loss_gap_abertura_abaixo_do_gatilho():
+    idx = pd.date_range("2025-01-06", periods=8, freq="W-MON")
+    close = pd.Series([100.0, 100.0, 100.0, 110.0, 112.0, 115.0, 120.0, 125.0], index=idx)
+    abert = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0, 82.0, 115.0, 120.0], index=idx)
+    maxima = np.maximum(close, abert)
+    minima = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0, 80.0, 115.0, 120.0], index=idx)
+
+    a = _analista_sintetico(close, abert, maxima, minima)
+    a.rsi_janela = 2
+    bt = Backtester(
+        a,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        stop_loss=0.10,
+    )
+    res = bt._rodar_ativo("TEST", min_barras=3)
+    assert res is not None
+    # Gatilho=90, mas abertura em idx[5] é 82 (gap abaixo) -> saída na abertura (82)
+    assert res["stops"] == 1
+    assert np.isclose(res["vendas"].loc[idx[5]], 82.0, atol=1e-12)
+    assert np.isclose(res["estrategia"].loc[idx[5]], 82.0 / 112.0 - 1.0, atol=1e-12)
+
+
+def test_trailing_stop_acompanha_pico_do_trade():
+    idx = pd.date_range("2025-01-06", periods=8, freq="W-MON")
+    close = pd.Series([100.0, 100.0, 100.0, 110.0, 112.0, 140.0, 144.0, 148.0], index=idx)
+    abert = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0, 115.0, 142.0, 144.0], index=idx)
+    maxima = pd.Series([100.0, 100.0, 100.0, 110.0, 120.0, 150.0, 145.0, 148.0], index=idx)
+    minima = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0, 112.0, 130.0, 144.0], index=idx)
+
+    a = _analista_sintetico(close, abert, maxima, minima)
+    a.rsi_janela = 2
+    bt = Backtester(
+        a,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        trailing_stop=0.10,
+    )
+    res = bt._rodar_ativo("TEST", min_barras=3)
+    assert res is not None
+
+    # Compra em idx[4] a 100 -> pico vira 120; em idx[5] gatilho=108 (min 112 sobrevive) -> pico vira 150.
+    # Em idx[6] gatilho=150*0.9=135 -> min=130 aciona trailing stop em 135.
+    assert res["stops"] == 1
+    assert np.isclose(res["vendas"].loc[idx[6]], 135.0, atol=1e-12)
+    assert np.isclose(res["estrategia"].loc[idx[6]], 135.0 / 140.0 - 1.0, atol=1e-12)
+    equity_final = (1.0 + res["estrategia"]).prod()
+    assert np.isclose(equity_final, 1.35, atol=1e-12)
+
+
+def test_atr_stop_usa_atr_barra_anterior_sem_look_ahead():
+    idx = pd.date_range("2025-01-06", periods=8, freq="W-MON")
+    close = pd.Series([100.0, 100.0, 100.0, 102.0, 104.0, 105.0, 106.0, 107.0], index=idx)
+    abert = pd.Series([100.0, 100.0, 100.0, 100.0, 102.0, 104.0, 105.0, 106.0], index=idx)
+    # Até idx[4], TR = 2.0 constante => ATR[4] = 2.0 exato.
+    # Em idx[5], máxima dispara para 130 (alterando ATR[5]), mas gatilho deve usar ATR[4] = 2.0 e pico[4] = 104.
+    maxima = pd.Series([101.0, 101.0, 101.0, 102.0, 104.0, 130.0, 106.0, 107.0], index=idx)
+    minima = pd.Series([99.0, 99.0, 99.0, 100.0, 102.0, 99.0, 105.0, 106.0], index=idx)
+
+    a = _analista_sintetico(close, abert, maxima, minima)
+    a.rsi_janela = 2
+    bt = Backtester(
+        a,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        atr_mult=2.0,
+        atr_janela=3,
+    )
+    res = bt._rodar_ativo("TEST", min_barras=3)
+    assert res is not None
+
+    # Em idx[5]: pico_trade=104, ATR[t-1]=2.0 => gatilho = 104 - 2*2 = 100.0; min=99 <= 100 -> sai em 100.0
+    assert res["stops"] == 1
+    assert np.isclose(res["vendas"].loc[idx[5]], 100.0, atol=1e-12)
+    assert np.isclose(res["estrategia"].loc[idx[5]], 100.0 / 104.0 - 1.0, atol=1e-12)
+
+    # Alterar máxima da própria barra idx[5] (que só fecha em t) não pode alterar a saída em idx[5]
+    maxima_alt = maxima.copy()
+    maxima_alt.loc[idx[5]] = 250.0
+    a_alt = _analista_sintetico(close, abert, maxima_alt, minima)
+    a_alt.rsi_janela = 2
+    bt_alt = Backtester(
+        a_alt,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        atr_mult=2.0,
+        atr_janela=3,
+    )
+    res_alt = bt_alt._rodar_ativo("TEST", min_barras=3)
+    assert res_alt is not None
+    assert np.isclose(res_alt["vendas"].loc[idx[5]], 100.0, atol=1e-12)
+    assert np.isclose(res_alt["estrategia"].loc[idx[5]], res["estrategia"].loc[idx[5]], atol=1e-12)
+
+
+def test_slippage_proporcional_ao_volume():
+    idx = pd.date_range("2025-01-06", periods=8, freq="W-MON")
+    close = pd.Series([100.0, 100.0, 100.0, 110.0, 110.0, 105.0, 105.0, 105.0], index=idx)
+    abert = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0, 110.0, 100.0, 100.0], index=idx)
+
+    vol_alto = pd.Series(1_000_000.0, index=idx)
+    vol_baixo = pd.Series(2_000.0, index=idx)
+
+    a_liq = _analista_sintetico(close, abert, volume=vol_alto)
+    a_liq.rsi_janela = 2
+    a_iliq = _analista_sintetico(close, abert, volume=vol_baixo)
+    a_iliq.rsi_janela = 2
+
+    params = dict(
+        estrategia="sma",
+        custo=0.001,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        slippage_base=0.002,
+        impacto_volume=0.1,
+        capital_inicial=100_000.0,
+    )
+    res_liq = Backtester(a_liq, **params)._rodar_ativo("TEST", min_barras=3)
+    res_iliq = Backtester(a_iliq, **params)._rodar_ativo("TEST", min_barras=3)
+    assert res_liq is not None and res_iliq is not None
+
+    # Em idx[4]: compra a 100 e fecha em 110.
+    # Liquidez alta: vol_fin = 100_000_000 => taxa = 0.001 + 0.002 + 0.1 * (100_000 / 100_000_000) = 0.0031
+    # Liquidez baixa: vol_fin = 200_000 => taxa = 0.001 + 0.002 + 0.1 * (100_000 / 200_000) = 0.053
+    esperado_liq = (1.0 - 0.0031) * (110.0 / 100.0) - 1.0
+    esperado_iliq = (1.0 - 0.053) * (110.0 / 100.0) - 1.0
+    assert np.isclose(res_liq["estrategia"].loc[idx[4]], esperado_liq, atol=1e-12)
+    assert np.isclose(res_iliq["estrategia"].loc[idx[4]], esperado_iliq, atol=1e-12)
+    assert res_iliq["m_est"]["total"] < res_liq["m_est"]["total"]
+
+
+def test_ir_compensacao_prejuizo_e_isencao_mensal():
+    # Datas em meses distintos para isolar apuração mensal
+    idx = pd.to_datetime(
+        [
+            "2025-01-02",
+            "2025-01-03",
+            "2025-01-06",  # inicio (pos=0)
+            "2025-01-07",  # sinal compra trade 1 (close 110 > 100)
+            "2025-01-08",  # compra trade 1 a 100; fecha em 95 -> pos=0 (95 < 110)
+            "2025-01-15",  # vende trade 1 na abertura a 90 (prejuizo -10%); fecha 90 -> pos=0
+            "2025-02-03",  # sinal compra trade 2 (close 95 > 90)
+            "2025-02-04",  # compra trade 2 a 90; fecha 105 -> pos=1
+            "2025-02-05",  # fecha 100 < 105 -> pos=0 (sinal venda)
+            "2025-02-10",  # vende trade 2 na abertura a 105 (lucro +15% sobre 90k -> 105k)
+        ]
+    )
+    close = pd.Series([100.0, 100.0, 100.0, 110.0, 95.0, 90.0, 95.0, 105.0, 100.0, 100.0], index=idx)
+    abert = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0, 90.0, 90.0, 90.0, 105.0, 105.0], index=idx)
+
+    a = _analista_sintetico(close, abert, intervalo="1d")
+    a.rsi_janela = 2
+
+    # 1) Compensação de prejuízo acumulado sem isenção mensal:
+    # Trade 1: 100_000 -> 90_000 (prejuízo = 10_000, IR = 0)
+    # Trade 2: 90_000 -> 105_000 (lucro = 15_000; compensa 10_000 => base = 5_000; IR 15% = 750)
+    bt_comp = Backtester(
+        a,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        capital_inicial=100_000.0,
+        aliquota_ir=0.15,
+        isencao_mensal_ir=0.0,
+    )
+    res_comp = bt_comp._rodar_ativo("TEST", min_barras=3)
+    assert res_comp is not None
+    assert np.isclose(res_comp["ir_pago"], 750.0, atol=1e-9)
+    equity_comp = 100_000.0 * (1.0 + res_comp["estrategia"]).prod()
+    assert np.isclose(equity_comp, 104_250.0, atol=1e-9)
+
+    # 2) Isenção mensal: dois trades lucrativos em meses diferentes
+    idx_is = pd.to_datetime(
+        [
+            "2025-01-02",
+            "2025-01-03",
+            "2025-01-06",  # inicio
+            "2025-01-07",  # sinal compra 1 (110 > 100)
+            "2025-01-08",  # compra 1 a 100; fecha 105 (< 110 -> pos=0)
+            "2025-01-15",  # vende 1 na abertura a 120 (venda=18_000 <= 20_000 => ISENTO); fecha 100 (pos=0)
+            "2025-02-03",  # sinal compra 2 (125 > 100)
+            "2025-02-04",  # compra 2 a 100; fecha 110 (< 125 -> pos=0)
+            "2025-02-10",  # vende 2 na abertura a 125 (venda=22_500 > 20_000 => TRIBUTADO)
+        ]
+    )
+    close_is = pd.Series([100.0, 100.0, 100.0, 110.0, 105.0, 100.0, 125.0, 110.0, 110.0], index=idx_is)
+    abert_is = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0, 120.0, 100.0, 100.0, 125.0], index=idx_is)
+    a_is = _analista_sintetico(close_is, abert_is, intervalo="1d")
+    a_is.rsi_janela = 2
+
+    # Capital inicial 15_000:
+    # Trade 1 (Jan): 15_000 -> 18_000 (venda 18_000 <= 20_000 => isento, IR = 0)
+    # Trade 2 (Fev): 18_000 -> 22_500 (venda 22_500 > 20_000 => lucro 4_500 * 15% = 675)
+    bt_is = Backtester(
+        a_is,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        capital_inicial=15_000.0,
+        aliquota_ir=0.15,
+        isencao_mensal_ir=20_000.0,
+    )
+    res_is = bt_is._rodar_ativo("TEST", min_barras=3)
+    assert res_is is not None
+    assert np.isclose(res_is["ir_pago"], 675.0, atol=1e-9)
+    equity_is = 15_000.0 * (1.0 + res_is["estrategia"]).prod()
+    assert np.isclose(equity_is, 21_825.0, atol=1e-9)
+
+    # 3) Múltiplos stops simultâneos: saída ocorre no maior gatilho ativo
+    idx_m = pd.date_range("2025-01-06", periods=8, freq="W-MON")
+    close_m = pd.Series([100.0, 100.0, 100.0, 110.0, 120.0, 125.0, 130.0, 135.0], index=idx_m)
+    abert_m = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0, 120.0, 125.0, 130.0], index=idx_m)
+    max_m = pd.Series([100.0, 100.0, 100.0, 110.0, 120.0, 125.0, 130.0, 135.0], index=idx_m)
+    min_m = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 125.0, 130.0], index=idx_m)
+    a_m = _analista_sintetico(close_m, abert_m, max_m, min_m)
+    a_m.rsi_janela = 2
+    # Compra em idx_m[4] a 100 -> pico vira 120.
+    # Em idx_m[5]: stop_loss=10% => 90; trailing_stop=5% => 120*0.95 = 114 (maior gatilho).
+    # min_m[5]=100 <= 114 => deve sair exatamente em 114.
+    bt_m = Backtester(
+        a_m,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        stop_loss=0.10,
+        trailing_stop=0.05,
+    )
+    res_m = bt_m._rodar_ativo("TEST", min_barras=3)
+    assert res_m is not None
+    assert res_m["stops"] == 1
+    assert np.isclose(res_m["vendas"].loc[idx_m[5]], 114.0, atol=1e-12)
+
+
+def test_compatibilidade_colunas_stops_ir_e_equivalencia_vetorizado():
+    rng = np.random.default_rng(42)
+    idx = pd.date_range("2022-01-03", periods=80, freq="W-MON")
+    close = pd.Series(100.0 * np.cumprod(1.0 + rng.normal(0.003, 0.025, 80)), index=idx)
+    abert = close * (1.0 + rng.normal(0.0, 0.005, 80))
+    a = _analista_sintetico(close, abert)
+
+    bt_vet = Backtester(a, estrategia="sma", custo=0.001, sma_curta=4, sma_longa=12, caixa_rende_rf=False)
+    df_vet = bt_vet.executar()
+    assert "Stops" in df_vet.columns
+    assert "IR_Pago" in df_vet.columns
+    assert df_vet.loc["TEST", "Stops"] == 0
+    assert df_vet.loc["TEST", "IR_Pago"] == 0.0
+
+    # Motor de eventos com stop inalcançável (99%) deve coincidir exatamente com o vetorizado
+    cfg = ConfigBacktest(
+        estrategia="sma",
+        custo=0.001,
+        sma_curta=4,
+        sma_longa=12,
+        caixa_rende_rf=False,
+        stop_loss=0.99,
+    )
+    bt_ev = Backtester.de_config(a, cfg)
+    bt_ev.executar()
+    pd.testing.assert_series_equal(
+        bt_vet.resultados["TEST"]["estrategia"],
+        bt_ev.resultados["TEST"]["estrategia"],
+        atol=1e-12,
+    )
+
+    df_comp, _ = Backtester.comparar_estrategias(
+        a, custo=0.001, sma_curta=4, sma_longa=12, caixa_rende_rf=False, stop_loss=0.10, aliquota_ir=0.15
+    )
+    assert "Stops" in df_comp.columns
+    assert "IR_Pago" in df_comp.columns
 
 
 @pytest.mark.network
