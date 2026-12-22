@@ -415,6 +415,7 @@ class AnalistaQuantitativo:
                 (minima - fech_ant).abs(),
             ],
             axis=1,
+            sort=True,
         ).max(axis=1)
         return tr.ewm(alpha=1.0 / janela, min_periods=janela, adjust=False).mean()
 
@@ -443,7 +444,9 @@ class AnalistaQuantitativo:
             if b not in retornos_bench.columns or b == t:
                 betas[t] = np.nan
                 continue
-            par = pd.concat([retornos_ativos[t], retornos_bench[b]], axis=1, keys=["a", "b"]).dropna()
+            serie_a = retornos_ativos[t]
+            serie_b = retornos_bench[b].reindex(serie_a.index)
+            par = pd.DataFrame({"a": serie_a, "b": serie_b}).dropna()
             var_b = par["b"].var() if len(par) >= 10 else np.nan
             betas[t] = par["a"].cov(par["b"]) / var_b if (len(par) >= 10 and var_b and var_b > 0) else np.nan
         return pd.Series(betas)

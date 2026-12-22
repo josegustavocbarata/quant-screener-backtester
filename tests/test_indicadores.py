@@ -1,5 +1,6 @@
 """Testes de indicadores técnicos (RSI, ATR, drawdown) e pipeline OHLCV com fixture via monkeypatch."""
 
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -165,3 +166,27 @@ def test_subunidade_gbp_escala_high_low_sem_escalar_volume(monkeypatch):
     assert np.isclose(a.maxima_nativa["SHEL.L"].iloc[0], 25.50)
     assert np.isclose(a.minima_nativa["SHEL.L"].iloc[0], 24.50)
     assert np.isclose(a.dados_volume["SHEL.L"].iloc[0], 1_000_000.0)
+
+
+def test_betas_e_atr_indices_desalinhados_sem_pandas4warning():
+    idx = pd.date_range("2024-01-01", periods=20, freq="W-MON")
+    bench_ret = np.linspace(-0.02, 0.03, len(idx) - 1)
+    bench_precos = pd.Series(100.0 * np.concatenate(([1.0], np.cumprod(1.0 + bench_ret))), index=idx)
+    retornos_ativos = pd.DataFrame({"AAPL": 2.0 * bench_ret}, index=idx[1:])
+
+    analista = AnalistaQuantitativo(["AAPL"])
+    analista.mercado_de = {"AAPL": "US"}
+    analista.precos_benchmarks = pd.DataFrame({"^GSPC": bench_precos})
+
+    close = pd.Series(100.0, index=idx)
+    high = pd.Series(101.0, index=idx[1:])
+    low = pd.Series(99.0, index=idx[1:])
+
+    with warnings.catch_warnings(record=True) as avisos:
+        warnings.simplefilter("always")
+        betas = analista._betas(retornos_ativos)
+        atr = AnalistaQuantitativo.calcular_atr(high, low, close, janela=14)
+
+    assert not avisos
+    assert np.isclose(betas["AAPL"], 2.0, atol=1e-12)
+    assert np.isclose(atr.iloc[-1], 2.0, atol=1e-9)
