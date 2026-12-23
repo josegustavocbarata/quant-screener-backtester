@@ -560,6 +560,199 @@ def test_carteira_soma_ir_pago_dos_ativos():
     assert np.isclose(df.loc["CARTEIRA (peso igual)", "IR_Pago"], 4_500.0, atol=1e-9)
 
 
+def test_max_dd_duracao_recuperada_e_aberta_ate_final():
+    idx = pd.date_range("2024-01-01", periods=10, freq="W-MON")
+    a = _analista_sintetico(pd.Series(100.0, index=idx))
+    bt = Backtester(a, estrategia="sma", custo=0.0, caixa_rende_rf=False)
+
+    # 1) Sem drawdown: apenas altas -> duração 0
+    m_alta = bt._metricas(pd.Series([0.05, 0.05, 0.05], index=idx[:3]), 0.0)
+    assert m_alta["max_dd_duracao"] == 0
+
+    # 2) Drawdown recuperado: 1.0 -> 1.20 (pico) -> 0.90 (1) -> 0.99 (2) -> 1.287 (recupera) -> 1.35
+    ret_rec = pd.Series([0.20, -0.25, 0.10, 0.30, 0.05], index=idx[:5])
+    m_rec = bt._metricas(ret_rec, 0.0)
+    assert m_rec["max_dd_duracao"] == 2
+
+    # 3) Dois drawdowns: primeiro recuperado (1 barra), segundo aberto até o fim (4 barras)
+    ret_aberto = pd.Series([0.20, -0.10, 0.20, -0.20, 0.05, -0.05, 0.02], index=idx[:7])
+    m_aberto = bt._metricas(ret_aberto, 0.0)
+    assert m_aberto["max_dd_duracao"] == 4
+
+    # 4) Queda desde a 1ª barra abaixo do patrimônio inicial (1.0) sem recuperação
+    ret_ini = pd.Series([-0.10, 0.05, -0.02], index=idx[:3])
+    m_ini = bt._metricas(ret_ini, 0.0)
+    assert m_ini["max_dd_duracao"] == 3
+
+
+def test_turnover_anual_conhecido_vetorizado_e_eventos():
+    # 13 barras totais; rsi_janela=2, sma_curta=1, sma_longa=2 => inicio = idx[2], janela = 10 barras (idx[3..12])
+    idx = pd.date_range("2025-01-06", periods=13, freq="W-MON")
+    # pos[k] = 1 quando close[k] > close[k-1]
+    # idx[2]=100 (pos=0)
+    # idx[3]=110 (pos=1) -> entra em idx[4] (+1 troca)
+    # idx[4]=115 (pos=1) -> mantém em idx[5]
+    # idx[5]=105 (pos=0) -> sai em idx[6] (+1 troca)
+    # idx[6]=100 (pos=0) -> caixa em idx[7]
+    # idx[7]=110 (pos=1) -> entra em idx[8] (+1 troca)
+    # idx[8..12] crescentes -> mantém comprado até o fim
+    # Total na janela de 10 barras = 3 trocas => turnover_anual = (3 / 10) * 52 = 15.6
+    close = pd.Series(
+        [100.0, 100.0, 100.0, 110.0, 115.0, 105.0, 100.0, 110.0, 112.0, 114.0, 116.0, 118.0, 120.0],
+        index=idx,
+    )
+    abert = close.shift(1).fillna(100.0)
+    a = _analista_sintetico(close, abert)
+    a.rsi_janela = 2
+
+    bt_vet = Backtester(
+        a, estrategia="sma", custo=0.0, sma_curta=1, sma_longa=2, caixa_rende_rf=False, execucao="abertura"
+    )
+    df_vet = bt_vet.executar(min_barras=5)
+    assert np.isclose(bt_vet.resultados["TEST"]["turnover_anual"], 15.6, atol=1e-12)
+    assert np.isclose(df_vet.loc["TEST", "Turnover_Anual"], 15.6, atol=1e-2)
+
+    # Motor de eventos sem acionar stop deve produzir o mesmo turnover exato
+    bt_ev = Backtester(
+        a,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        stop_loss=0.99,
+    )
+    df_ev = bt_ev.executar(min_barras=5)
+    assert np.isclose(bt_ev.resultados["TEST"]["turnover_anual"], 15.6, atol=1e-12)
+    assert np.isclose(df_ev.loc["TEST", "Turnover_Anual"], 15.6, atol=1e-2)
+
+    # Motor de eventos com stop acionado contabiliza também a saída por stop como troca
+    minima = close.copy()
+    minima.loc[idx[9]] = 80.0  # aciona stop_loss=0.10 na 2ª entrada (abertura idx[8]=110 -> gatilho=99)
+    a_stop = _analista_sintetico(close, abert, maxima=close.copy(), minima=minima)
+    a_stop.rsi_janela = 2
+    bt_stop = Backtester(
+        a_stop,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        stop_loss=0.10,
+    )
+    bt_stop.executar(min_barras=5)
+    # 2 entradas + 1 saída por sinal + 1 saída por stop = 4 trocas em 10 barras => (4 / 10) * 52 = 20.8
+    assert bt_stop.resultados["TEST"]["stops"] == 1
+    assert np.isclose(bt_stop.resultados["TEST"]["turnover_anual"], 20.8, atol=1e-12)
+
+
+def test_metricas_benchmark_com_e_sem_benchmark_e_carteira():
+    idx = pd.date_range("2023-01-02", periods=60, freq="W-MON")
+    rng = np.random.default_rng(55)
+    ret_bench = pd.Series(0.004 + rng.normal(0.0, 0.012, len(idx)), index=idx)
+    bench_precos = pd.Series(100.0 * np.cumprod(1.0 + ret_bench.values), index=idx)
+
+    # Dois ativos em tendência crescente com retornos proporcionais ao benchmark + alfa positivo
+    ret_a = np.maximum(0.002, 1.5 * ret_bench.values + 0.004)
+    ret_b = np.maximum(0.001, 0.5 * ret_bench.values + 0.002)
+    close_df = pd.DataFrame(
+        {
+            "AAA": 100.0 * np.cumprod(1.0 + ret_a),
+            "BBB": 100.0 * np.cumprod(1.0 + ret_b),
+        },
+        index=idx,
+    )
+    a = AnalistaQuantitativo(["AAA", "BBB"], periodo="2y", intervalo="1wk", moeda_base="USD")
+    a.moeda_efetiva = "USD"
+    a.mercado_de = {"AAA": "US", "BBB": "US"}
+    a.moeda_de = {"AAA": "USD", "BBB": "USD"}
+    a.escala_de = {"AAA": 1.0, "BBB": 1.0}
+    a.dados_precos = close_df
+    a.dados_abertura = close_df.copy()
+    a.precos_nativos = close_df.copy()
+    a.abertura_nativa = close_df.copy()
+    a.taxas_livres = pd.DataFrame(0.0, index=idx, columns=["AAA", "BBB"])
+
+    # 1) Sem benchmark carregado: não quebra e colunas de benchmark ficam NaN
+    bt_sem = Backtester(
+        a, estrategia="sma", custo=0.0, sma_curta=3, sma_longa=8, caixa_rende_rf=False, execucao="fechamento"
+    )
+    df_sem = bt_sem.executar()
+    novas_cols = [
+        "MaxDD_Duracao_Estrat",
+        "MaxDD_Duracao_BH",
+        "Turnover_Anual",
+        "Excesso_Bench_%",
+        "Info_Ratio",
+        "Beta_Bench",
+    ]
+    for col in novas_cols:
+        assert col in df_sem.columns
+    assert "CARTEIRA (peso igual)" in df_sem.index
+    assert df_sem["Excesso_Bench_%"].isna().all()
+    assert df_sem["Info_Ratio"].isna().all()
+    assert df_sem["Beta_Bench"].isna().all()
+    assert df_sem["MaxDD_Duracao_Estrat"].notna().all()
+    assert df_sem["Turnover_Anual"].notna().all()
+
+    # 2) Com benchmark disponível (^GSPC): calcula excesso, IR e beta para ativos e carteira
+    a.precos_benchmarks = pd.DataFrame({"^GSPC": bench_precos}, index=idx)
+    bt_com = Backtester(
+        a, estrategia="sma", custo=0.0, sma_curta=3, sma_longa=8, caixa_rende_rf=False, execucao="fechamento"
+    )
+    df_com = bt_com.executar()
+    assert df_com["Excesso_Bench_%"].notna().all()
+    assert df_com["Info_Ratio"].notna().all()
+    assert df_com["Beta_Bench"].notna().all()
+    assert df_com.loc["AAA", "Beta_Bench"] > df_com.loc["BBB", "Beta_Bench"]
+    assert df_com.loc["CARTEIRA (peso igual)", "Excesso_Bench_%"] > 0.0
+
+    # 3) comparar_estrategias também expõe as novas colunas sem quebrar
+    df_comp, _ = Backtester.comparar_estrategias(
+        a, custo=0.0, sma_curta=3, sma_longa=8, caixa_rende_rf=False, execucao="fechamento"
+    )
+    for col in novas_cols:
+        assert col in df_comp.columns
+
+
+def test_backtester_avaliar_significancia():
+    idx = pd.date_range("2022-01-03", periods=100, freq="W-MON")
+    rng = np.random.default_rng(17)
+    close_df = pd.DataFrame(
+        {
+            "AAA": 100.0 * np.cumprod(1.0 + rng.normal(0.01, 0.01, len(idx))),
+            "BBB": 100.0 * np.cumprod(1.0 + rng.normal(0.008, 0.012, len(idx))),
+        },
+        index=idx,
+    )
+    a = AnalistaQuantitativo(["AAA", "BBB"], periodo="2y", intervalo="1wk", moeda_base="USD")
+    a.moeda_efetiva = "USD"
+    a.mercado_de = {"AAA": "US", "BBB": "US"}
+    a.moeda_de = {"AAA": "USD", "BBB": "USD"}
+    a.escala_de = {"AAA": 1.0, "BBB": 1.0}
+    a.dados_precos = close_df
+    a.dados_abertura = close_df.copy()
+    a.precos_nativos = close_df.copy()
+    a.abertura_nativa = close_df.copy()
+    a.taxas_livres = pd.DataFrame(0.0, index=idx, columns=["AAA", "BBB"])
+
+    bt = Backtester(a, estrategia="sma", custo=0.0, sma_curta=3, sma_longa=8, caixa_rende_rf=False)
+    with pytest.raises(ValueError):
+        bt.avaliar_significancia()
+
+    bt.executar()
+    sig1 = bt.avaliar_significancia(n_amostras=300, seed=42)
+    sig2 = bt.avaliar_significancia(n_amostras=300, seed=42)
+
+    pd.testing.assert_frame_equal(sig1, sig2)
+    assert list(sig1.index) == ["AAA", "BBB", "CARTEIRA (peso igual)"]
+    assert list(sig1.columns) == ["Sharpe_Obs", "IC_Inf", "IC_Sup", "P_Valor", "Tamanho_Bloco"]
+    assert np.isclose(sig1.loc["AAA", "Sharpe_Obs"], bt.resultados["AAA"]["m_est"]["sharpe"], atol=1e-12)
+    assert (sig1["IC_Inf"] <= sig1["IC_Sup"]).all()
+
+
 @pytest.mark.network
 def test_integracao_rede_yahoo_smoke():
     a = AnalistaQuantitativo(["AAPL"], periodo="1y", intervalo="1wk", moeda_base="USD")

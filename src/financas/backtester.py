@@ -9,6 +9,7 @@ import pandas as pd
 
 from financas.analista import AnalistaQuantitativo
 from financas.config import ESTRATEGIAS_VALIDAS, ConfigBacktest
+from financas.estatistica import bootstrap_sharpe
 
 logger = logging.getLogger(__name__)
 
@@ -197,7 +198,21 @@ class Backtester:
     def _anos(self, ret: pd.Series | pd.DataFrame) -> float:
         return len(ret) / self.a.fator
 
-    def _metricas(self, ret: pd.Series, rf: pd.Series | float) -> dict[str, float]:
+    @staticmethod
+    def _max_dd_duracao(dd: pd.Series) -> int:
+        """Duração máxima de drawdown em barras consecutivas abaixo do pico."""
+        atual = 0
+        maximo = 0
+        for val in dd.to_numpy(dtype=float):
+            if val < -1e-12:
+                atual += 1
+                if atual > maximo:
+                    maximo = atual
+            else:
+                atual = 0
+        return maximo
+
+    def _metricas(self, ret: pd.Series, rf: pd.Series | float) -> dict[str, float | int]:
         equity = (1.0 + ret).cumprod()
         anos = self._anos(ret)
         total = equity.iloc[-1] - 1.0
@@ -210,7 +225,9 @@ class Backtester:
         desvio_neg = np.sqrt((excesso.clip(upper=0) ** 2).mean())
         sortino = excesso.mean() / desvio_neg * np.sqrt(self.a.fator) if desvio_neg > 1e-12 else np.nan
         pico = np.maximum(equity.cummax(), 1.0)
-        max_dd = (equity / pico - 1.0).min()
+        dd = equity / pico - 1.0
+        max_dd = dd.min()
+        max_dd_duracao = self._max_dd_duracao(dd)
         calmar = cagr / abs(max_dd) if not np.isnan(cagr) and max_dd < 0 else np.nan
         return {
             "total": float(total),
@@ -219,7 +236,61 @@ class Backtester:
             "sharpe": float(sharpe),
             "sortino": float(sortino),
             "max_dd": float(max_dd),
+            "max_dd_duracao": int(max_dd_duracao),
             "calmar": float(calmar),
+        }
+
+    def _retornos_benchmark(self, ticker: str, indice: pd.Index) -> pd.Series | None:
+        """Retornos do benchmark de mercado do ativo alinhados ao índice, ou None se indisponível."""
+        a = self.a
+        if ticker not in a.mercado_de or a.precos_benchmarks.empty:
+            return None
+        bench_sym = a.benchmark_de(ticker)
+        if bench_sym not in a.precos_benchmarks.columns:
+            return None
+        serie_p = a.precos_benchmarks[bench_sym].dropna()
+        if len(serie_p) < 2:
+            return None
+        ret_b = serie_p.pct_change(fill_method=None).reindex(indice)
+        if ret_b.notna().sum() < 2:
+            return None
+        return ret_b
+
+    def _metricas_benchmark(
+        self,
+        ret_est: pd.Series,
+        ret_bench: pd.Series | None,
+    ) -> dict[str, float]:
+        """Calcula excesso de retorno anualizado (CAGR), razão de informação e beta vs benchmark."""
+        vazio = {"excesso_retorno": np.nan, "info_ratio": np.nan, "beta": np.nan}
+        if ret_bench is None:
+            return vazio
+        par = pd.DataFrame({"est": ret_est, "bench": ret_bench}).dropna()
+        if len(par) < 2:
+            return vazio
+
+        anos = self._anos(par)
+        tot_est = float((1.0 + par["est"]).prod() - 1.0)
+        tot_bench = float((1.0 + par["bench"]).prod() - 1.0)
+        cagr_est = (1.0 + tot_est) ** (1.0 / anos) - 1.0 if anos > 0 and tot_est > -1.0 else np.nan
+        cagr_bench = (1.0 + tot_bench) ** (1.0 / anos) - 1.0 if anos > 0 and tot_bench > -1.0 else np.nan
+        excesso_retorno = (
+            float(cagr_est - cagr_bench)
+            if not (np.isnan(cagr_est) or np.isnan(cagr_bench))
+            else np.nan
+        )
+
+        diff = par["est"] - par["bench"]
+        desvio_diff = float(diff.std())
+        info_ratio = float(diff.mean() / desvio_diff * np.sqrt(self.a.fator)) if desvio_diff > 1e-12 else np.nan
+
+        var_b = float(par["bench"].var())
+        beta = float(par["est"].cov(par["bench"]) / var_b) if var_b > 1e-12 else np.nan
+
+        return {
+            "excesso_retorno": excesso_retorno,
+            "info_ratio": info_ratio,
+            "beta": beta,
         }
 
     @staticmethod
@@ -364,6 +435,7 @@ class Backtester:
 
         ret_est_vals = np.zeros(len(idx_j), dtype=float)
         investido_vals = np.zeros(len(idx_j), dtype=float)
+        trocas_vals = np.zeros(len(idx_j), dtype=float)
         ret_trades: list[float] = []
         compras_dict: dict[pd.Timestamp, float] = {}
         vendas_dict: dict[pd.Timestamp, float] = {}
@@ -437,6 +509,7 @@ class Backtester:
                     equity = _fechar_posicao(b_prev, n_prev, vol_prev, dt_prev)
                 em_posicao = False
                 shares = 0.0
+                trocas_vals[j] += 1.0
                 equity *= 1.0 + rf_t
                 investido_vals[j] = 0.0
                 ret_est_vals[j] = equity / eq_prev - 1.0 if eq_prev > 0.0 else 0.0
@@ -459,6 +532,7 @@ class Backtester:
                     compras_dict[dt_prev] = n_prev
                 em_posicao = True
                 entradas += 1
+                trocas_vals[j] += 1.0
 
             if not em_posicao:
                 equity *= 1.0 + rf_t
@@ -481,6 +555,7 @@ class Backtester:
                 shares = 0.0
                 cooldown = True
                 stops += 1
+                trocas_vals[j] += 1.0
                 equity *= 1.0 + rf_t
                 investido_vals[j] = 0.0
             elif min_n <= gatilho:
@@ -489,6 +564,7 @@ class Backtester:
                 shares = 0.0
                 cooldown = True
                 stops += 1
+                trocas_vals[j] += 1.0
                 investido_vals[j] = 0.0
             else:
                 equity = shares * b_t
@@ -512,6 +588,10 @@ class Backtester:
         compras = pd.Series(compras_dict, dtype=float)
         vendas = pd.Series(vendas_dict, dtype=float)
         win_rate, payoff = self._resumo_trades(ret_trades)
+        trocas_j = pd.Series(trocas_vals, index=idx_j)
+        turnover_anual = float(trocas_j.mean() * self.a.fator)
+        ret_bench = self._retornos_benchmark(ticker, idx_j)
+        m_bench = self._metricas_benchmark(ret_est, ret_bench)
 
         pendente = None
         if self.execucao == "abertura":
@@ -529,10 +609,14 @@ class Backtester:
             "bh": ret_bh,
             "r_bruto": r_j,
             "intra": intra_j,
+            "trocas": trocas_j,
+            "benchmark": ret_bench,
             "m_est": self._metricas(ret_est, rf[janela]),
             "m_bh": self._metricas(ret_bh, rf[janela]),
+            "m_bench": m_bench,
             "trades": entradas,
             "stops": stops,
+            "turnover_anual": turnover_anual,
             "ir_pago": float(ir_pago_total),
             "win_rate": win_rate,
             "payoff": payoff,
@@ -590,6 +674,7 @@ class Backtester:
         janela = idx > inicio
         ret_est, ret_bh, pos_ef_j = ret_est[janela], ret_bh[janela], pos_ef[janela]
         gap_j, intra_j, r_j = gap[janela], intra[janela], r[janela]
+        trocas_j = trocas[janela]
         if len(ret_est) < min_barras:
             return None
 
@@ -614,6 +699,9 @@ class Backtester:
             vendas = nativo[d.index[(d == -1).values]]
 
         win_rate, payoff = self._estatisticas_trades(pos_ef_j, gap_j, intra_j, r_j)
+        turnover_anual = float(trocas_j.mean() * self.a.fator)
+        ret_bench = self._retornos_benchmark(ticker, ret_est.index)
+        m_bench = self._metricas_benchmark(ret_est, ret_bench)
 
         pendente = None
         if self.execucao == "abertura" and pos.iloc[-1] != pos_ef.iloc[-1]:
@@ -628,10 +716,14 @@ class Backtester:
             "bh": ret_bh,
             "r_bruto": r_j,
             "intra": intra_j,
+            "trocas": trocas_j,
+            "benchmark": ret_bench,
             "m_est": self._metricas(ret_est, rf[janela]),
             "m_bh": self._metricas(ret_bh, rf[janela]),
+            "m_bench": m_bench,
             "trades": entradas,
             "stops": 0,
+            "turnover_anual": turnover_anual,
             "ir_pago": 0.0,
             "win_rate": win_rate,
             "payoff": payoff,
@@ -680,7 +772,7 @@ class Backtester:
 
         linhas = {}
         for t, r in self.resultados.items():
-            e, b = r["m_est"], r["m_bh"]
+            e, b, mb = r["m_est"], r["m_bh"], r["m_bench"]
             linhas[t] = {
                 "Anos": round(self._anos(r["estrategia"]), 1),
                 "CAGR_Estrat_%": e["cagr"] * 100.0,
@@ -691,13 +783,19 @@ class Backtester:
                 "Sortino_BH": b["sortino"],
                 "MaxDD_Estrat_%": e["max_dd"] * 100.0,
                 "MaxDD_BH_%": b["max_dd"] * 100.0,
+                "MaxDD_Duracao_Estrat": e["max_dd_duracao"],
+                "MaxDD_Duracao_BH": b["max_dd_duracao"],
                 "Calmar_Estrat": e["calmar"],
                 "Compras": r["trades"],
                 "Stops": r["stops"],
+                "Turnover_Anual": r["turnover_anual"],
                 "Win_Rate_%": r["win_rate"],
                 "Payoff": r["payoff"],
                 "Tempo_Investido_%": r["tempo_investido"] * 100.0,
                 "IR_Pago": r["ir_pago"],
+                "Excesso_Bench_%": mb["excesso_retorno"] * 100.0,
+                "Info_Ratio": mb["info_ratio"],
+                "Beta_Bench": mb["beta"],
                 "Melhor_por_Sharpe": (
                     "Estratégia"
                     if (not np.isnan(e["sharpe"]) and (np.isnan(b["sharpe"]) or e["sharpe"] > b["sharpe"]))
@@ -728,9 +826,34 @@ class Backtester:
 
                 rf_df = pd.concat({t: r["rf"] for t, r in self.resultados.items()}, axis=1)
                 rf_med = rf_df.reindex(idx_comum).mean(axis=1)
-                self.carteira = {"estrategia": ret_est_cart, "bh": ret_bh_cart}
+
+                trocas_df = (
+                    pd.concat({t: r["trocas"] for t, r in self.resultados.items()}, axis=1)
+                    .reindex(idx_comum)
+                    .fillna(0.0)
+                )
+                turnover_cart = float(trocas_df.mean(axis=1).mean() * self.a.fator)
+
+                bench_cols = {
+                    t: r["benchmark"].reindex(idx_comum)
+                    for t, r in self.resultados.items()
+                    if r["benchmark"] is not None
+                }
+                ret_bench_cart: pd.Series | None = None
+                if bench_cols:
+                    bench_df = pd.DataFrame(bench_cols, index=idx_comum).dropna()
+                    if len(bench_df) >= 2:
+                        eq_bench_cart = (1.0 + bench_df).cumprod().mean(axis=1)
+                        ret_bench_cart = eq_bench_cart.pct_change()
+                        ret_bench_cart.iloc[0] = eq_bench_cart.iloc[0] - 1.0
+
+                self.carteira = {"estrategia": ret_est_cart, "bh": ret_bh_cart, "rf": rf_med}
+                if ret_bench_cart is not None:
+                    self.carteira["benchmark"] = ret_bench_cart
+
                 e = self._metricas(self.carteira["estrategia"], rf_med)
                 b = self._metricas(self.carteira["bh"], rf_med)
+                mb_cart = self._metricas_benchmark(ret_est_cart, ret_bench_cart)
                 linhas["CARTEIRA (peso igual)"] = {
                     "Anos": round(self._anos(est_df), 1),
                     "CAGR_Estrat_%": e["cagr"] * 100.0,
@@ -741,13 +864,19 @@ class Backtester:
                     "Sortino_BH": b["sortino"],
                     "MaxDD_Estrat_%": e["max_dd"] * 100.0,
                     "MaxDD_BH_%": b["max_dd"] * 100.0,
+                    "MaxDD_Duracao_Estrat": e["max_dd_duracao"],
+                    "MaxDD_Duracao_BH": b["max_dd_duracao"],
                     "Calmar_Estrat": e["calmar"],
                     "Compras": np.nan,
                     "Stops": np.nan,
+                    "Turnover_Anual": turnover_cart,
                     "Win_Rate_%": np.nan,
                     "Payoff": np.nan,
                     "Tempo_Investido_%": np.nan,
                     "IR_Pago": sum(r["ir_pago"] for r in self.resultados.values()),
+                    "Excesso_Bench_%": mb_cart["excesso_retorno"] * 100.0,
+                    "Info_Ratio": mb_cart["info_ratio"],
+                    "Beta_Bench": mb_cart["beta"],
                     "Melhor_por_Sharpe": (
                         "Estratégia"
                         if (not np.isnan(e["sharpe"]) and (np.isnan(b["sharpe"]) or e["sharpe"] > b["sharpe"]))
@@ -761,6 +890,54 @@ class Backtester:
             logger.warning(msg)
 
         return self.resumo
+
+    def avaliar_significancia(
+        self,
+        n_amostras: int = 1000,
+        tamanho_bloco: int | None = None,
+        seed: int | None = 42,
+    ) -> pd.DataFrame:
+        """Avalia a significância estatística do Sharpe via Moving Block Bootstrap."""
+        if not self.resultados:
+            raise ValueError("Rode executar() antes de avaliar_significancia().")
+
+        linhas: dict[str, dict[str, float | int]] = {}
+        for t, r in self.resultados.items():
+            res_bs = bootstrap_sharpe(
+                r["estrategia"],
+                rf=r.get("rf", 0.0),
+                fator=self.a.fator,
+                n_amostras=n_amostras,
+                tamanho_bloco=tamanho_bloco,
+                seed=seed,
+            )
+            linhas[t] = {
+                "Sharpe_Obs": res_bs["sharpe_obs"],
+                "IC_Inf": res_bs["ic_inf"],
+                "IC_Sup": res_bs["ic_sup"],
+                "P_Valor": res_bs["p_valor"],
+                "Tamanho_Bloco": res_bs["tamanho_bloco"],
+            }
+
+        if self.carteira is not None:
+            rf_cart = self.carteira.get("rf", 0.0)
+            res_bs = bootstrap_sharpe(
+                self.carteira["estrategia"],
+                rf=rf_cart,
+                fator=self.a.fator,
+                n_amostras=n_amostras,
+                tamanho_bloco=tamanho_bloco,
+                seed=seed,
+            )
+            linhas["CARTEIRA (peso igual)"] = {
+                "Sharpe_Obs": res_bs["sharpe_obs"],
+                "IC_Inf": res_bs["ic_inf"],
+                "IC_Sup": res_bs["ic_sup"],
+                "P_Valor": res_bs["p_valor"],
+                "Tamanho_Bloco": res_bs["tamanho_bloco"],
+            }
+
+        return pd.DataFrame.from_dict(linhas, orient="index")
 
     @classmethod
     def comparar_estrategias(
@@ -817,13 +994,19 @@ class Backtester:
                         "Sortino_Estrat": row["Sortino_Estrat"],
                         "MaxDD_Estrat_%": row["MaxDD_Estrat_%"],
                         "MaxDD_BH_%": row["MaxDD_BH_%"],
+                        "MaxDD_Duracao_Estrat": row["MaxDD_Duracao_Estrat"],
+                        "MaxDD_Duracao_BH": row["MaxDD_Duracao_BH"],
                         "Calmar_Estrat": row["Calmar_Estrat"],
                         "Compras": row["Compras"],
                         "Stops": row["Stops"],
+                        "Turnover_Anual": row["Turnover_Anual"],
                         "Win_Rate_%": row["Win_Rate_%"],
                         "Payoff": row["Payoff"],
                         "Tempo_Investido_%": row["Tempo_Investido_%"],
                         "IR_Pago": row["IR_Pago"],
+                        "Excesso_Bench_%": row["Excesso_Bench_%"],
+                        "Info_Ratio": row["Info_Ratio"],
+                        "Beta_Bench": row["Beta_Bench"],
                         "Vencedor_vs_BH": row["Melhor_por_Sharpe"],
                     }
                 )
