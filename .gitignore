@@ -10,3 +10,5 @@ build/
 data/
 *.csv
 !tests/fixtures/*.csv
+
+.venv/

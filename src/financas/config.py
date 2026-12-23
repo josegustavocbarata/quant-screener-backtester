@@ -76,6 +76,15 @@ class ConfigBacktest:
     rsi_saida: float | None = None
     caixa_rende_rf: bool = True
     execucao: str = "abertura"
+    stop_loss: float | None = None
+    trailing_stop: float | None = None
+    atr_mult: float | None = None
+    atr_janela: int = 14
+    slippage_base: float = 0.0
+    impacto_volume: float = 0.0
+    capital_inicial: float = 100_000.0
+    aliquota_ir: float = 0.0
+    isencao_mensal_ir: float = 0.0
 
     def __post_init__(self) -> None:
         self.estrategia = str(self.estrategia).strip().lower()
@@ -95,6 +104,24 @@ class ConfigBacktest:
             and self.sma_curta >= self.sma_longa
         ):
             raise ValueError("`sma_curta` deve ser menor que `sma_longa`.")
+        if self.stop_loss is not None and not (0.0 < self.stop_loss < 1.0):
+            raise ValueError("`stop_loss` deve satisfazer 0 < stop_loss < 1.")
+        if self.trailing_stop is not None and not (0.0 < self.trailing_stop < 1.0):
+            raise ValueError("`trailing_stop` deve satisfazer 0 < trailing_stop < 1.")
+        if self.atr_mult is not None and not (self.atr_mult > 0.0):
+            raise ValueError("`atr_mult` deve ser > 0.")
+        if self.atr_janela < 2:
+            raise ValueError("`atr_janela` deve ser >= 2.")
+        if not (self.slippage_base >= 0.0):
+            raise ValueError("`slippage_base` deve ser >= 0.")
+        if not (self.impacto_volume >= 0.0):
+            raise ValueError("`impacto_volume` deve ser >= 0.")
+        if not (self.capital_inicial > 0.0):
+            raise ValueError("`capital_inicial` deve ser > 0.")
+        if not (0.0 <= self.aliquota_ir < 1.0):
+            raise ValueError("`aliquota_ir` deve satisfazer 0 <= aliquota_ir < 1.")
+        if not (self.isencao_mensal_ir >= 0.0):
+            raise ValueError("`isencao_mensal_ir` deve ser >= 0.")
 
 
 def carregar_config_yaml(caminho: str | Path) -> tuple[ConfigAnalise, ConfigBacktest]:

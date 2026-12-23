@@ -94,8 +94,13 @@ class AnalistaQuantitativo:
 
         self.dados_precos = pd.DataFrame()
         self.dados_abertura = pd.DataFrame()
+        self.dados_maxima = pd.DataFrame()
+        self.dados_minima = pd.DataFrame()
         self.precos_nativos = pd.DataFrame()
         self.abertura_nativa = pd.DataFrame()
+        self.maxima_nativa = pd.DataFrame()
+        self.minima_nativa = pd.DataFrame()
+        self.dados_volume = pd.DataFrame()
         self.precos_benchmarks = pd.DataFrame()
         self.retornos = pd.DataFrame()
         self.dados_fundamentos = pd.DataFrame()
@@ -224,7 +229,7 @@ class AnalistaQuantitativo:
         self.taxas_livres = pd.DataFrame({t: series[self.moeda_taxa(t)] for t in self.tickers})
 
     def extrair_dados(self) -> None:
-        """Baixa preços (ativos + benchmarks + câmbio), fundamentos e taxas livres de risco."""
+        """Baixa preços OHLC (ativos + benchmarks + câmbio), volume, fundamentos e taxas livres."""
         logger.info("Identificando mercado e moeda de cada ativo...")
         self._classificar_ativos()
 
@@ -241,6 +246,9 @@ class AnalistaQuantitativo:
 
         precos = tornar_naive(extrair_campo(brutos, "Close", simbolos)).dropna(axis="columns", how="all")
         abertura = tornar_naive(extrair_campo(brutos, "Open", simbolos))
+        maxima = tornar_naive(extrair_campo(brutos, "High", simbolos))
+        minima = tornar_naive(extrair_campo(brutos, "Low", simbolos))
+        volume = tornar_naive(extrair_campo(brutos, "Volume", simbolos))
 
         faltando = [t for t in self.tickers if t not in precos.columns]
         if faltando:
@@ -253,11 +261,27 @@ class AnalistaQuantitativo:
         abertura = abertura.where(abertura > 0).fillna(precos.ffill(limit=2).shift(1)).fillna(precos)
         abertura = abertura.where(precos.notna())
 
+        maxima = maxima.reindex(index=precos.index, columns=precos.columns)
+        maxima = maxima.where(maxima > 0).fillna(np.maximum(precos, abertura)).where(precos.notna())
+
+        minima = minima.reindex(index=precos.index, columns=precos.columns)
+        minima = minima.where(minima > 0).fillna(np.minimum(precos, abertura)).where(precos.notna())
+
+        volume = volume.reindex(index=precos.index, columns=self.tickers).fillna(0.0)
+
+        # Escala de subunidades (ex.: GBp -> GBP) aplicada apenas aos preços, nunca ao volume
         escala = pd.Series({c: self.escala_de.get(c, 1.0) for c in precos.columns})
-        precos, abertura = precos * escala, abertura * escala
+        precos = precos * escala
+        abertura = abertura * escala
+        maxima = maxima * escala
+        minima = minima * escala
 
         bench_cols = [b for b in benchmarks if b in precos.columns]
-        nat_p, nat_a, nat_b = precos[self.tickers], abertura[self.tickers], precos[bench_cols]
+        nat_p = precos[self.tickers]
+        nat_a = abertura[self.tickers]
+        nat_max = maxima[self.tickers]
+        nat_min = minima[self.tickers]
+        nat_b = precos[bench_cols]
 
         moedas = {self.moeda_de[t] for t in self.tickers}
         if self.moeda_base == "auto":
@@ -266,7 +290,11 @@ class AnalistaQuantitativo:
             base = self.moeda_base
 
         tickers_ok, bench_ok = list(self.tickers), list(bench_cols)
-        precos_base, abertura_base, bench_base = nat_p.copy(), nat_a.copy(), nat_b.copy()
+        precos_base = nat_p.copy()
+        abertura_base = nat_a.copy()
+        maxima_base = nat_max.copy()
+        minima_base = nat_min.copy()
+        bench_base = nat_b.copy()
         usd_c: dict[str, pd.Series] = {}
 
         if base != "local" and {self.moeda_de[c] for c in tickers_ok + bench_ok} - {base}:
@@ -288,6 +316,8 @@ class AnalistaQuantitativo:
                 novos_b = [b for b in bench_ok if self.moeda_de[b] not in falhas]
                 precos_base = converter_moeda(nat_p[novos_t], self.moeda_de, usd_c, base)
                 abertura_base = converter_moeda(nat_a[novos_t], self.moeda_de, usd_a, base)
+                maxima_base = converter_moeda(nat_max[novos_t], self.moeda_de, usd_c, base)
+                minima_base = converter_moeda(nat_min[novos_t], self.moeda_de, usd_c, base)
                 bench_base = converter_moeda(nat_b[novos_b], self.moeda_de, usd_c, base)
                 tickers_ok, bench_ok = novos_t, novos_b
                 logger.info("   Câmbio aplicado (via USD): retornos, risco e Market Cap em %s.", base)
@@ -304,8 +334,13 @@ class AnalistaQuantitativo:
         self.tickers = tickers_ok
         self.precos_nativos = nat_p[tickers_ok].ffill(limit=2)
         self.abertura_nativa = nat_a[tickers_ok].ffill(limit=2)
+        self.maxima_nativa = nat_max[tickers_ok].ffill(limit=2)
+        self.minima_nativa = nat_min[tickers_ok].ffill(limit=2)
         self.dados_precos = precos_base.ffill(limit=2)
         self.dados_abertura = abertura_base.ffill(limit=2)
+        self.dados_maxima = maxima_base.ffill(limit=2)
+        self.dados_minima = minima_base.ffill(limit=2)
+        self.dados_volume = volume[tickers_ok]
         self.precos_benchmarks = bench_base.ffill(limit=2)
         self.retornos = self.dados_precos.pct_change(fill_method=None).iloc[1:].dropna(how="all")
 
@@ -330,9 +365,15 @@ class AnalistaQuantitativo:
                     if not serie_fator.empty:
                         fator_mcap = float(serie_fator.iloc[-1])
 
+            vol_info = self._num(info.get("averageVolume", info.get("volume")))
+            if np.isnan(vol_info) and ticker in self.dados_volume.columns:
+                vol_serie = self.dados_volume[ticker].replace(0, np.nan).dropna()
+                if not vol_serie.empty:
+                    vol_info = float(vol_serie.tail(20).mean())
+
             fundamentos[ticker] = {
                 "Moeda_Orig": self.moeda_de[ticker],
-                "Volume_Medio": self._num(info.get("averageVolume", info.get("volume"))),
+                "Volume_Medio": vol_info,
                 "Market_Cap_Bi": (mcap_orig * fator_mcap) / 1e9 if not np.isnan(mcap_orig) else np.nan,
                 "PE": self._num(info.get("trailingPE", info.get("forwardPE"))),
                 "PB": self._num(info.get("priceToBook")),
@@ -359,6 +400,26 @@ class AnalistaQuantitativo:
         return rsi.where(~((media_perda == 0) & (media_ganho > 0)), 100.0)
 
     @staticmethod
+    def calcular_atr(
+        maxima: pd.Series,
+        minima: pd.Series,
+        fechamento: pd.Series,
+        janela: int = 14,
+    ) -> pd.Series:
+        """Average True Range (ATR de Wilder) na unidade de preço fornecida."""
+        fech_ant = fechamento.shift(1)
+        tr = pd.concat(
+            [
+                maxima - minima,
+                (maxima - fech_ant).abs(),
+                (minima - fech_ant).abs(),
+            ],
+            axis=1,
+            sort=True,
+        ).max(axis=1)
+        return tr.ewm(alpha=1.0 / janela, min_periods=janela, adjust=False).mean()
+
+    @staticmethod
     def calcular_drawdown(precos: pd.DataFrame | pd.Series) -> pd.DataFrame | pd.Series:
         """Série de drawdown (fração negativa) a partir dos preços."""
         return precos / precos.cummax() - 1.0
@@ -383,7 +444,9 @@ class AnalistaQuantitativo:
             if b not in retornos_bench.columns or b == t:
                 betas[t] = np.nan
                 continue
-            par = pd.concat([retornos_ativos[t], retornos_bench[b]], axis=1, keys=["a", "b"]).dropna()
+            serie_a = retornos_ativos[t]
+            serie_b = retornos_bench[b].reindex(serie_a.index)
+            par = pd.DataFrame({"a": serie_a, "b": serie_b}).dropna()
             var_b = par["b"].var() if len(par) >= 10 else np.nan
             betas[t] = par["a"].cov(par["b"]) / var_b if (len(par) >= 10 and var_b and var_b > 0) else np.nan
         return pd.Series(betas)
@@ -442,6 +505,18 @@ class AnalistaQuantitativo:
             }
         )
 
+        atr_pct = pd.Series(index=nativos.columns, dtype=float)
+        if not self.maxima_nativa.empty and not self.minima_nativa.empty:
+            for t in nativos.columns:
+                c_s = nativos[t].dropna()
+                if c_s.size >= self.rsi_janela and t in self.maxima_nativa.columns and t in self.minima_nativa.columns:
+                    h_s = self.maxima_nativa[t].reindex(c_s.index)
+                    l_s = self.minima_nativa[t].reindex(c_s.index)
+                    atr_val = self.calcular_atr(h_s, l_s, c_s, self.rsi_janela).iloc[-1]
+                    atr_pct[t] = (atr_val / c_s.iloc[-1]) * 100.0 if c_s.iloc[-1] > 0 else np.nan
+                else:
+                    atr_pct[t] = np.nan
+
         base = pd.DataFrame(
             {
                 "Retorno_Periodo_%": retorno_total * 100.0,
@@ -453,6 +528,7 @@ class AnalistaQuantitativo:
                 "Beta": beta,
                 "RSI": rsi_atual,
                 "Sinal_RSI": rsi_atual.map(self._sinal_rsi),
+                "ATR_%": atr_pct,
                 "Tendencia": self._tendencia(nativos),
             }
         )
