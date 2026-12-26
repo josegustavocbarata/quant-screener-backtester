@@ -136,15 +136,28 @@ def fred_diario(
     return (1.0 + anual / 100.0) ** (1.0 / 252.0) - 1.0, nota
 
 
+def _normalizar_datas_diarias(idx: pd.Index) -> pd.DatetimeIndex:
+    """Converte índice temporal para datas naive à meia-noite (evita deslocamento de 1 dia no searchsorted)."""
+    dt_idx = pd.DatetimeIndex(idx)
+    if dt_idx.tz is not None:
+        dt_idx = dt_idx.tz_convert("UTC").tz_localize(None)
+    return dt_idx.normalize()
+
+
 def acumular_taxa(taxa_diaria: pd.Series, indice: pd.DatetimeIndex) -> pd.Series:
     """Capitaliza a taxa diária dentro do período exato de cada retorno [indice[i-1], indice[i])."""
     taxa = taxa_diaria.dropna().sort_index()
     if taxa.empty or len(indice) == 0:
         return pd.Series(0.0, index=indice)
-    log_acum = np.concatenate([[0.0], np.log1p(taxa.values).cumsum()])
-    passo_ini = (indice[1] - indice[0]) if len(indice) > 1 else pd.Timedelta(days=7)
-    limites = indice.insert(0, indice[0] - passo_ini)
-    pos_limites = taxa.index.searchsorted(limites, side="left")
+    taxa_datas = _normalizar_datas_diarias(taxa.index)
+    taxa_norm = pd.Series(taxa.values, index=taxa_datas)
+    if taxa_norm.index.has_duplicates:
+        taxa_norm = taxa_norm.loc[~taxa_norm.index.duplicated(keep="last")]
+    idx_datas = _normalizar_datas_diarias(indice)
+    log_acum = np.concatenate([[0.0], np.log1p(taxa_norm.values).cumsum()])
+    passo_ini = (idx_datas[1] - idx_datas[0]) if len(idx_datas) > 1 else pd.Timedelta(days=7)
+    limites = idx_datas.insert(0, idx_datas[0] - passo_ini)
+    pos_limites = taxa_norm.index.searchsorted(limites, side="left")
     inicios, fins = pos_limites[:-1], pos_limites[1:]
     return pd.Series(np.expm1(log_acum[fins] - log_acum[inicios]), index=indice)
 

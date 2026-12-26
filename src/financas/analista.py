@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+from pathlib import Path
 from typing import Iterable
 
 import numpy as np
 import pandas as pd
 
+from financas.cache import (
+    CacheDados,
+    gerar_chave_cache,
+    normalizar_indice_temporal,
+    normalizar_payload_chave,
+)
 from financas.cambio import baixar_cambios, converter_moeda, fator_cambio
 from financas.config import ConfigAnalise
 from financas.dados import (
@@ -64,7 +72,13 @@ class AnalistaQuantitativo:
         moeda_base: str = "auto",
         moedas: dict[str, str] | None = None,
         taxas_livres_manuais: dict[str, float] | None = None,
+        usar_cache: bool = True,
+        forcar_atualizacao: bool = False,
+        cache_ttl_horas: float = 24.0,
+        cache_dir: str | Path | None = None,
     ) -> None:
+        if isinstance(tickers, (str, bytes)):
+            raise ValueError("`tickers` deve ser uma coleção de strings (ex.: ['AAPL']), não uma string única.")
         cfg = ConfigAnalise(
             tickers=list(tickers),
             periodo=periodo,
@@ -73,6 +87,10 @@ class AnalistaQuantitativo:
             moeda_base=moeda_base,
             moedas=moedas or {},
             taxas_livres_manuais=taxas_livres_manuais or {},
+            usar_cache=usar_cache,
+            forcar_atualizacao=forcar_atualizacao,
+            cache_ttl_horas=cache_ttl_horas,
+            cache_dir=cache_dir,
         )
         self.config = cfg
         self.tickers: list[str] = list(cfg.tickers)
@@ -85,6 +103,10 @@ class AnalistaQuantitativo:
         self.moeda_efetiva: str = "local"
         self.moedas_manuais: dict[str, str] = dict(cfg.moedas)
         self.taxas_manuais: dict[str, float] = dict(cfg.taxas_livres_manuais)
+        self.usar_cache: bool = cfg.usar_cache
+        self.forcar_atualizacao: bool = cfg.forcar_atualizacao
+        self.cache_ttl_horas: float = cfg.cache_ttl_horas
+        self.cache_dir: str | Path | None = cfg.cache_dir
 
         self.mercado_de: dict[str, str] = {}
         self.moeda_de: dict[str, str] = {}
@@ -118,6 +140,10 @@ class AnalistaQuantitativo:
             moeda_base=cfg.moeda_base,
             moedas=cfg.moedas,
             taxas_livres_manuais=cfg.taxas_livres_manuais,
+            usar_cache=cfg.usar_cache,
+            forcar_atualizacao=cfg.forcar_atualizacao,
+            cache_ttl_horas=cfg.cache_ttl_horas,
+            cache_dir=cfg.cache_dir,
         )
 
     @staticmethod
@@ -204,6 +230,170 @@ class AnalistaQuantitativo:
                 self.MERCADOS[mk][1],
             )
 
+    def _criar_cache(self) -> CacheDados | None:
+        if not self.usar_cache or self.cache_ttl_horas <= 0.0:
+            return None
+        return CacheDados(cache_dir=self.cache_dir, ttl_horas=self.cache_ttl_horas)
+
+    def _obter_precos_brutos(self, simbolos: list[str]) -> pd.DataFrame:
+        """Obtém dados brutos OHLCV usando cache local (quando habilitado)."""
+        params = normalizar_payload_chave(
+            tickers=simbolos,
+            periodo=self.periodo,
+            intervalo=self.intervalo,
+            moeda_base=self.moeda_base,
+            tipo_serie="precos",
+        )
+        chave = gerar_chave_cache(
+            tickers=simbolos,
+            periodo=self.periodo,
+            intervalo=self.intervalo,
+            moeda_base=self.moeda_base,
+            tipo_serie="precos",
+        )
+        cache = self._criar_cache()
+
+        if cache is not None and not self.forcar_atualizacao:
+            em_cache = cache.carregar(chave)
+            if em_cache is not None:
+                logger.info("   Preços OHLCV carregados do cache local (%s).", chave)
+                return em_cache
+
+        brutos = baixar_precos_yahoo(simbolos, period=self.periodo, interval=self.intervalo)
+        if brutos is not None and not brutos.empty:
+            brutos = normalizar_indice_temporal(brutos)
+            precos_check = extrair_campo(brutos, "Close", simbolos).dropna(axis="columns", how="all")
+            todos_presentes = all(s in precos_check.columns for s in simbolos)
+            if cache is not None and todos_presentes:
+                cache.salvar(chave, brutos, parametros=params)
+        return brutos
+
+    def _obter_cambios_brutos(
+        self,
+        moedas: set[str],
+    ) -> tuple[dict[str, pd.Series], dict[str, pd.Series], list[str]]:
+        """Obtém séries brutas de câmbio via USD usando cache local (quando habilitado)."""
+        moedas_ord = sorted(moedas)
+        params = normalizar_payload_chave(
+            tickers=moedas_ord,
+            periodo=self.periodo,
+            intervalo=self.intervalo,
+            moeda_base=self.moeda_base,
+            tipo_serie="fx",
+        )
+        chave = gerar_chave_cache(
+            tickers=moedas_ord,
+            periodo=self.periodo,
+            intervalo=self.intervalo,
+            moeda_base=self.moeda_base,
+            tipo_serie="fx",
+        )
+        cache = self._criar_cache()
+
+        if cache is not None and not self.forcar_atualizacao:
+            em_cache = cache.carregar_com_meta(chave)
+            if em_cache is not None:
+                df_fx, meta_fx = em_cache
+                extras = meta_fx.get("extras", {})
+                moedas_disp = extras.get("moedas_disponiveis", [])
+                usd_c = {
+                    m: df_fx[f"close:{m}"].dropna()
+                    for m in moedas_disp
+                    if f"close:{m}" in df_fx.columns
+                }
+                usd_a = {
+                    m: df_fx[f"open:{m}"].dropna()
+                    for m in moedas_disp
+                    if f"open:{m}" in df_fx.columns
+                }
+                falhas = list(extras.get("falhas", []))
+                if not falhas:
+                    logger.info("   Séries cambiais carregadas do cache local (%s).", chave)
+                    return usd_c, usd_a, falhas
+
+        usd_c, usd_a, falhas = baixar_cambios(moedas_ord, periodo=self.periodo, intervalo=self.intervalo)
+        if cache is not None and usd_c and not falhas:
+            colunas: dict[str, pd.Series] = {}
+            for m in sorted(usd_c):
+                colunas[f"close:{m}"] = usd_c[m]
+                colunas[f"open:{m}"] = usd_a.get(m, usd_c[m])
+            df_fx = pd.DataFrame(colunas)
+            if not df_fx.empty:
+                cache.salvar(
+                    chave,
+                    df_fx,
+                    parametros=params,
+                    metadados_extra={
+                        "moedas_disponiveis": sorted(usd_c),
+                        "falhas": [],
+                    },
+                )
+        return usd_c, usd_a, falhas
+
+    def _obter_taxa_livre_moeda(
+        self,
+        moeda: str,
+        indice: pd.DatetimeIndex,
+        fim: pd.Timestamp,
+    ) -> tuple[pd.Series, str, bool]:
+        """Obtém série bruta de taxa livre de risco de uma moeda usando cache local (quando habilitado)."""
+        if moeda in self.taxas_manuais or len(indice) == 0:
+            return taxa_da_moeda(
+                moeda=moeda,
+                indice=indice,
+                fim=fim,
+                fator=self.fator,
+                taxas_manuais=self.taxas_manuais,
+            )
+
+        cal_payload = ",".join(pd.DatetimeIndex(indice).strftime("%Y-%m-%d")).encode("utf-8")
+        cal_hash = hashlib.sha256(cal_payload).hexdigest()[:12]
+        rf_tokens = [moeda, f"CAL:{cal_hash}"]
+        params = normalizar_payload_chave(
+            tickers=rf_tokens,
+            periodo=self.periodo,
+            intervalo=self.intervalo,
+            moeda_base=self.moeda_base,
+            tipo_serie="rf",
+        )
+        chave = gerar_chave_cache(
+            tickers=rf_tokens,
+            periodo=self.periodo,
+            intervalo=self.intervalo,
+            moeda_base=self.moeda_base,
+            tipo_serie="rf",
+        )
+        cache = self._criar_cache()
+
+        if cache is not None and not self.forcar_atualizacao:
+            em_cache = cache.carregar_com_meta(chave)
+            if em_cache is not None:
+                df_rf, meta_rf = em_cache
+                if "taxa" in df_rf.columns:
+                    extras = meta_rf.get("extras", {})
+                    serie = df_rf["taxa"]
+                    if serie.index.equals(indice):
+                        desc = str(extras.get("desc", "cache local"))
+                        sem_taxa = bool(extras.get("sem_taxa", False))
+                        return serie, f"{desc} [cache]", sem_taxa
+
+        serie, desc, sem_taxa = taxa_da_moeda(
+            moeda=moeda,
+            indice=indice,
+            fim=fim,
+            fator=self.fator,
+            taxas_manuais=self.taxas_manuais,
+        )
+        eh_fallback = sem_taxa or ("plano b" in desc.lower())
+        if cache is not None and not eh_fallback and not serie.empty:
+            cache.salvar(
+                chave,
+                pd.DataFrame({"taxa": serie}, index=serie.index),
+                parametros=params,
+                metadados_extra={"desc": desc, "sem_taxa": sem_taxa},
+            )
+        return serie, desc, sem_taxa
+
     def obter_taxas_livres(self) -> None:
         """Monta a taxa livre de risco (por barra) de cada ticker, na moeda adequada."""
         indice = self.dados_precos.index
@@ -212,13 +402,7 @@ class AnalistaQuantitativo:
         series: dict[str, pd.Series] = {}
 
         for moeda in sorted({self.moeda_taxa(t) for t in self.tickers}):
-            serie, desc, sem_taxa = taxa_da_moeda(
-                moeda=moeda,
-                indice=indice,
-                fim=fim,
-                fator=self.fator,
-                taxas_manuais=self.taxas_manuais,
-            )
+            serie, desc, sem_taxa = self._obter_taxa_livre_moeda(moeda, indice, fim)
             if sem_taxa:
                 self.rf_sem_taxa.append(moeda)
             series[moeda] = serie
@@ -242,7 +426,7 @@ class AnalistaQuantitativo:
                 benchmarks.append(bench)
 
         simbolos = list(dict.fromkeys(self.tickers + benchmarks))
-        brutos = baixar_precos_yahoo(simbolos, period=self.periodo, interval=self.intervalo)
+        brutos = self._obter_precos_brutos(simbolos)
 
         precos = tornar_naive(extrair_campo(brutos, "Close", simbolos)).dropna(axis="columns", how="all")
         abertura = tornar_naive(extrair_campo(brutos, "Open", simbolos))
@@ -300,7 +484,7 @@ class AnalistaQuantitativo:
         if base != "local" and {self.moeda_de[c] for c in tickers_ok + bench_ok} - {base}:
             try:
                 usadas = {self.moeda_de[c] for c in tickers_ok + bench_ok} | {base}
-                usd_c, usd_a, falhas = baixar_cambios(usadas, periodo=self.periodo, intervalo=self.intervalo)
+                usd_c, usd_a, falhas = self._obter_cambios_brutos(usadas)
                 if base in falhas:
                     raise ValueError(f"sem câmbio para a moeda base {base}")
                 sem_cambio = [t for t in tickers_ok if self.moeda_de[t] in falhas]

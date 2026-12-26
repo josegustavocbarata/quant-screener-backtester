@@ -2,6 +2,7 @@
 
 from financas.analista import AnalistaQuantitativo
 from financas.backtester import Backtester
+from financas.cache import CacheDados, gerar_chave_cache
 from financas.config import (
     ConfigAnalise,
     ConfigBacktest,
@@ -17,12 +18,14 @@ __version__ = "4.0.0"
 __all__ = [
     "AnalistaQuantitativo",
     "Backtester",
+    "CacheDados",
     "ConfigAnalise",
     "ConfigBacktest",
     "bootstrap_sharpe",
     "carregar_config_yaml",
     "configurar_logging",
     "diagnosticar_fontes",
+    "gerar_chave_cache",
     "listar_mercados",
     "__version__",
 ]

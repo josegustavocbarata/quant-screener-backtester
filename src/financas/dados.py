@@ -11,6 +11,8 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from financas.cache import normalizar_indice_temporal
+
 logger = logging.getLogger(__name__)
 
 _SESSAO_HTTP: requests.Session | None = None
@@ -56,12 +58,10 @@ def extrair_campo(brutos: pd.DataFrame, campo: str, simbolos: list[str]) -> pd.D
 
 
 def tornar_naive(df: pd.DataFrame) -> pd.DataFrame:
-    """Remove fuso horário do índice (evita erro ao misturar bolsas de países diferentes)."""
+    """Normaliza o índice temporal para UTC naive, removendo NaT/duplicatas e ordenando."""
     if df.empty:
         return df.copy()
-    copia = df.copy()
-    copia.index = pd.DatetimeIndex(pd.to_datetime(copia.index)).tz_localize(None)
-    return copia
+    return normalizar_indice_temporal(df)
 
 
 def baixar_precos_yahoo(

@@ -72,8 +72,12 @@ class Backtester:
         self.a = analista
         self.estrategia = cfg.estrategia
         self.custo = cfg.custo
-        self.sma_curta = cfg.sma_curta or analista.sma_curta
-        self.sma_longa = cfg.sma_longa or analista.sma_longa
+        self.sma_curta = cfg.sma_curta if cfg.sma_curta is not None else analista.sma_curta
+        self.sma_longa = cfg.sma_longa if cfg.sma_longa is not None else analista.sma_longa
+        if self.sma_curta >= self.sma_longa:
+            raise ValueError(
+                f"`sma_curta` ({self.sma_curta}) deve ser menor que `sma_longa` ({self.sma_longa})."
+            )
         self.rsi_entrada = (
             (45.0 if self.estrategia == "sma_rsi" else 30.0)
             if cfg.rsi_entrada is None
@@ -84,6 +88,10 @@ class Backtester:
             if cfg.rsi_saida is None
             else float(cfg.rsi_saida)
         )
+        if self.rsi_entrada >= self.rsi_saida:
+            raise ValueError(
+                f"`rsi_entrada` ({self.rsi_entrada}) deve ser menor que `rsi_saida` ({self.rsi_saida})."
+            )
         self.caixa_rende_rf = cfg.caixa_rende_rf
         self.execucao = cfg.execucao
         self.stop_loss = cfg.stop_loss

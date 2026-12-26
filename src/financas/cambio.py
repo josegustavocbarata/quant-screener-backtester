@@ -41,14 +41,17 @@ def baixar_cambios(
             fecho, abert = pd.DataFrame(), pd.DataFrame()
 
         for m, (simbolo, invertido) in pares.items():
-            if simbolo not in fecho.columns or fecho[simbolo].dropna().empty:
+            if simbolo not in fecho.columns:
                 falhas.append(m)
                 continue
-            c = fecho[simbolo].dropna()
+            c = fecho[simbolo].where(lambda x: x > 0).dropna()
+            if c.empty:
+                falhas.append(m)
+                continue
             a = abert[simbolo].reindex(c.index) if simbolo in abert.columns else c.copy()
             a = a.where(a > 0).fillna(c.shift(1)).fillna(c)
-            usd_c[m] = 1 / c if invertido else c
-            usd_a[m] = 1 / a if invertido else a
+            usd_c[m] = 1.0 / c if invertido else c
+            usd_a[m] = 1.0 / a if invertido else a
 
     return usd_c, usd_a, falhas
 
@@ -64,8 +67,17 @@ def fator_cambio(
     def usd(m: str) -> pd.Series:
         if m == "USD":
             return pd.Series(1.0, index=indice)
-        s = usd_por[m]
-        return s.reindex(s.index.union(indice)).ffill().bfill().reindex(indice)
+        s = usd_por[m].where(lambda x: x > 0).dropna()
+        if not s.empty and len(indice) > 0 and s.index.min() > indice.min():
+            logger.warning(
+                "Série cambial de %s inicia em %s, após o início do índice (%s); "
+                "aplicando bfill limitado a 5 barras para evitar look-ahead cambial.",
+                m,
+                s.index.min(),
+                indice.min(),
+            )
+        uniao = s.index.union(indice).sort_values()
+        return s.reindex(uniao).ffill().bfill(limit=5).reindex(indice)
 
     return usd(origem) / usd(base)
 
