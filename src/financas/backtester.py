@@ -145,11 +145,27 @@ class Backtester:
             )
         )
 
-    def _taxa_execucao(self, capital_ordem: float, volume_financeiro: float) -> float:
+    def _taxa_execucao(
+        self,
+        capital_ordem: float,
+        volume_financeiro: float,
+        *,
+        emitir_aviso: bool = True,
+    ) -> float:
         """Taxa total de execução (corretagem + slippage base + impacto proporcional à liquidez)."""
         taxa = self.custo + self.slippage_base
-        if self.impacto_volume > 0.0 and volume_financeiro > 0.0 and not np.isnan(volume_financeiro):
-            taxa += self.impacto_volume * (capital_ordem / volume_financeiro)
+        if self.impacto_volume > 0.0:
+            if volume_financeiro > 0.0 and not np.isnan(volume_financeiro):
+                taxa += self.impacto_volume * (capital_ordem / volume_financeiro)
+            else:
+                if emitir_aviso:
+                    logger.warning(
+                        "Volume financeiro ausente ou <= 0 com impacto_volume=%.4g; "
+                        "aplicando penalidade conservadora de liquidez (%.4g).",
+                        self.impacto_volume,
+                        self.impacto_volume,
+                    )
+                taxa += self.impacto_volume
         return min(taxa, 0.9999)
 
     def descricao(self) -> str:
@@ -236,7 +252,7 @@ class Backtester:
         dd = equity / pico - 1.0
         max_dd = dd.min()
         max_dd_duracao = self._max_dd_duracao(dd)
-        calmar = cagr / abs(max_dd) if not np.isnan(cagr) and max_dd < 0 else np.nan
+        calmar = cagr / abs(max_dd) if not np.isnan(cagr) and max_dd < -1e-12 else np.nan
         return {
             "total": float(total),
             "cagr": float(cagr),
@@ -385,16 +401,23 @@ class Backtester:
         pos_ef = pos.shift(1).fillna(0.0)
 
         r = base.pct_change()
-        if not a.dados_abertura.empty and ticker in a.dados_abertura.columns:
-            ab_base = a.dados_abertura[ticker].reindex(idx)
-            ab_base = ab_base.where(ab_base > 0).fillna(base.shift(1)).fillna(base)
+        has_ab_base = not a.dados_abertura.empty and ticker in a.dados_abertura.columns
+        has_ab_nat = not a.abertura_nativa.empty and ticker in a.abertura_nativa.columns
+
+        if has_ab_base:
+            ab_base_raw = a.dados_abertura[ticker].reindex(idx)
+            ab_base_raw = ab_base_raw.where(ab_base_raw > 0)
+            ab_base = ab_base_raw.fillna(base.shift(1)).fillna(base)
         else:
+            ab_base_raw = pd.Series(np.nan, index=idx)
             ab_base = base.copy()
 
-        if not a.abertura_nativa.empty and ticker in a.abertura_nativa.columns:
-            ab_nat = a.abertura_nativa[ticker].reindex(idx)
-            ab_nat = ab_nat.where(ab_nat > 0).fillna(nativo.shift(1)).fillna(nativo)
+        if has_ab_nat:
+            ab_nat_raw = a.abertura_nativa[ticker].reindex(idx)
+            ab_nat_raw = ab_nat_raw.where(ab_nat_raw > 0)
+            ab_nat = ab_nat_raw.fillna(nativo.shift(1)).fillna(nativo)
         else:
+            ab_nat_raw = pd.Series(np.nan, index=idx)
             ab_nat = nativo.copy()
 
         if not a.maxima_nativa.empty and ticker in a.maxima_nativa.columns:
@@ -413,13 +436,17 @@ class Backtester:
             vol = a.dados_volume[ticker].reindex(idx).fillna(0.0).clip(lower=0.0)
         else:
             vol = pd.Series(0.0, index=idx)
+        vol_causal = vol.where(vol > 0.0).ffill().shift(1)
 
         if self.atr_mult is not None:
             atr_prev_s = a.calcular_atr(max_nat, min_nat, nativo, janela=self.atr_janela).shift(1)
         else:
             atr_prev_s = pd.Series(np.nan, index=idx)
 
-        fx_close = (base / nativo.replace(0, np.nan)).fillna(1.0)
+        fx_close = (base / nativo.replace(0, np.nan)).replace([np.inf, -np.inf], np.nan)
+        fx_prev = fx_close.shift(1)
+        fx_open = (ab_base_raw / ab_nat_raw.replace(0, np.nan)).replace([np.inf, -np.inf], np.nan)
+        fx_causal = fx_open.fillna(fx_prev).fillna(1.0)
         intra = (base / ab_base - 1.0) if self.execucao == "abertura" else r.copy()
 
         janela = idx > inicio
@@ -439,7 +466,8 @@ class Backtester:
         prejuizo_acumulado = 0.0
         ir_pago_total = 0.0
         vendas_mes: dict[tuple[int, int], float] = {}
-        lucro_isento_mes: dict[tuple[int, int], float] = {}
+        resultado_liquido_mes: dict[tuple[int, int], float] = {}
+        avisou_sem_vol = False
 
         ret_est_vals = np.zeros(len(idx_j), dtype=float)
         investido_vals = np.zeros(len(idx_j), dtype=float)
@@ -450,134 +478,175 @@ class Backtester:
         entradas = 0
         stops = 0
 
+        def _calcular_taxa(capital_ordem: float, preco_ref: float, vol_ref: float) -> float:
+            nonlocal avisou_sem_vol
+            vol_fin = vol_ref * preco_ref if (not np.isnan(vol_ref) and vol_ref > 0.0) else np.nan
+            sem_liq = self.impacto_volume > 0.0 and (np.isnan(vol_fin) or vol_fin <= 0.0)
+            taxa = self._taxa_execucao(capital_ordem, vol_fin, emitir_aviso=(not avisou_sem_vol))
+            if sem_liq:
+                avisou_sem_vol = True
+            return taxa
+
+        def _liquidar_mes(mes: tuple[int, int]) -> None:
+            nonlocal equity, shares, custo_aquisicao, prejuizo_acumulado, ir_pago_total
+            vendas = vendas_mes.pop(mes, 0.0)
+            resultado = resultado_liquido_mes.pop(mes, 0.0)
+            if self.aliquota_ir <= 0.0 or (vendas == 0.0 and resultado == 0.0):
+                return
+
+            ir_mes = 0.0
+            if resultado < 0.0:
+                prejuizo_acumulado += -resultado
+            elif resultado > 0.0:
+                isento = self.isencao_mensal_ir > 0.0 and vendas <= self.isencao_mensal_ir
+                if not isento:
+                    compensado = min(prejuizo_acumulado, resultado)
+                    prejuizo_acumulado -= compensado
+                    ir_mes = (resultado - compensado) * self.aliquota_ir
+
+            ir_cobrado = min(ir_mes, max(0.0, equity))
+            if ir_cobrado > 0.0:
+                if em_posicao and equity > 0.0:
+                    fator_pos = (equity - ir_cobrado) / equity
+                    shares *= fator_pos
+                    custo_aquisicao *= fator_pos
+                equity -= ir_cobrado
+                ir_pago_total += ir_cobrado
+
+        def _liquidar_meses_anteriores(mes_limite: tuple[int, int]) -> None:
+            pendentes = sorted(m for m in (set(vendas_mes) | set(resultado_liquido_mes)) if m < mes_limite)
+            for mes in pendentes:
+                _liquidar_mes(mes)
+
+        def _liquidar_todos_meses() -> None:
+            pendentes = sorted(set(vendas_mes) | set(resultado_liquido_mes))
+            for mes in pendentes:
+                _liquidar_mes(mes)
+
         def _fechar_posicao(
             preco_saida_base: float,
             preco_saida_nat: float,
             vol_barra: float,
             data_saida: pd.Timestamp,
         ) -> float:
-            nonlocal prejuizo_acumulado, ir_pago_total
             valor_bruto = shares * preco_saida_base
-            vol_fin = vol_barra * preco_saida_base
-            taxa_out = self._taxa_execucao(valor_bruto, vol_fin)
+            taxa_out = _calcular_taxa(valor_bruto, preco_saida_base, vol_barra)
             valor_liquido = valor_bruto * (1.0 - taxa_out)
 
-            ir_op = 0.0
             if self.aliquota_ir > 0.0:
                 lucro_op = valor_liquido - custo_aquisicao
                 mes = (data_saida.year, data_saida.month)
                 vendas_mes[mes] = vendas_mes.get(mes, 0.0) + valor_bruto
-                isento_agora = self.isencao_mensal_ir > 0.0 and vendas_mes[mes] <= self.isencao_mensal_ir
+                resultado_liquido_mes[mes] = resultado_liquido_mes.get(mes, 0.0) + lucro_op
 
-                if lucro_op < 0.0:
-                    prejuizo_acumulado += -lucro_op
-                elif lucro_op > 0.0:
-                    if isento_agora:
-                        lucro_isento_mes[mes] = lucro_isento_mes.get(mes, 0.0) + lucro_op
-                    else:
-                        tributavel = lucro_op + lucro_isento_mes.pop(mes, 0.0)
-                        compensado = min(prejuizo_acumulado, tributavel)
-                        prejuizo_acumulado -= compensado
-                        ir_op = (tributavel - compensado) * self.aliquota_ir
-
-                ir_op = min(ir_op, valor_liquido)
-                ir_pago_total += ir_op
-
-            caixa_final = valor_liquido - ir_op
             if custo_aquisicao > 0.0:
-                ret_trades.append(caixa_final / custo_aquisicao - 1.0)
+                ret_trades.append(valor_liquido / custo_aquisicao - 1.0)
             vendas_dict[data_saida] = preco_saida_nat
-            return caixa_final
+            return valor_liquido
 
         for j, k in enumerate(range(k_inicio, len(idx))):
             dt = idx[k]
             dt_prev = idx[k - 1]
+            mes_dt = (dt.year, dt.month)
             sig = float(pos_ef.iloc[k])
             rf_t = float(rf.iloc[k])
             b_t = float(base.iloc[k])
             b_prev = float(base.iloc[k - 1])
             n_prev = float(nativo.iloc[k - 1])
             ab_b = float(ab_base.iloc[k])
+            ab_b_raw = float(ab_base_raw.iloc[k])
             ab_n = float(ab_nat.iloc[k])
             max_n = float(max_nat.iloc[k])
             min_n = float(min_nat.iloc[k])
-            vol_t = float(vol.iloc[k])
-            vol_prev = float(vol.iloc[k - 1])
-            fx_t = float(fx_close.iloc[k])
+            vol_k = float(vol_causal.iloc[k])
+            fx_k = float(fx_causal.iloc[k])
             atr_prev = float(atr_prev_s.iloc[k])
             eq_prev = equity
 
             if sig == 0.0:
                 cooldown = False
 
+            saiu_por_sinal = False
             if em_posicao and sig == 0.0:
                 if self.execucao == "abertura":
-                    equity = _fechar_posicao(ab_b, ab_n, vol_t, dt)
+                    equity = _fechar_posicao(ab_b, ab_n, vol_k, dt)
                 else:
-                    equity = _fechar_posicao(b_prev, n_prev, vol_prev, dt_prev)
+                    equity = _fechar_posicao(b_prev, n_prev, vol_k, dt_prev)
                 em_posicao = False
                 shares = 0.0
+                custo_aquisicao = 0.0
                 trocas_vals[j] += 1.0
+                saiu_por_sinal = True
+
+            _liquidar_meses_anteriores(mes_dt)
+
+            if saiu_por_sinal:
                 equity *= 1.0 + rf_t
-                investido_vals[j] = 0.0
-                ret_est_vals[j] = equity / eq_prev - 1.0 if eq_prev > 0.0 else 0.0
-                continue
-
-            if not em_posicao and sig == 1.0 and not cooldown:
-                if self.execucao == "abertura":
-                    taxa_in = self._taxa_execucao(equity, vol_t * ab_b)
-                    custo_aquisicao = equity
-                    shares = (equity * (1.0 - taxa_in)) / ab_b
-                    preco_entrada_nat = ab_n
-                    pico_trade = ab_n
-                    compras_dict[dt] = ab_n
-                else:
-                    taxa_in = self._taxa_execucao(equity, vol_prev * b_prev)
-                    custo_aquisicao = equity
-                    shares = (equity * (1.0 - taxa_in)) / b_prev
-                    preco_entrada_nat = n_prev
-                    pico_trade = n_prev
-                    compras_dict[dt_prev] = n_prev
-                em_posicao = True
-                entradas += 1
-                trocas_vals[j] += 1.0
-
-            if not em_posicao:
-                equity *= 1.0 + rf_t
-                investido_vals[j] = 0.0
-                ret_est_vals[j] = equity / eq_prev - 1.0 if eq_prev > 0.0 else 0.0
-                continue
-
-            gatilhos: list[float] = []
-            if self.stop_loss is not None:
-                gatilhos.append(preco_entrada_nat * (1.0 - self.stop_loss))
-            if self.trailing_stop is not None:
-                gatilhos.append(pico_trade * (1.0 - self.trailing_stop))
-            if self.atr_mult is not None and not np.isnan(atr_prev) and atr_prev > 0.0:
-                gatilhos.append(pico_trade - self.atr_mult * atr_prev)
-            gatilho = max(gatilhos) if gatilhos else -np.inf
-
-            if ab_n <= gatilho:
-                equity = _fechar_posicao(ab_b, ab_n, vol_t, dt)
-                em_posicao = False
-                shares = 0.0
-                cooldown = True
-                stops += 1
-                trocas_vals[j] += 1.0
-                equity *= 1.0 + rf_t
-                investido_vals[j] = 0.0
-            elif min_n <= gatilho:
-                equity = _fechar_posicao(gatilho * fx_t, gatilho, vol_t, dt)
-                em_posicao = False
-                shares = 0.0
-                cooldown = True
-                stops += 1
-                trocas_vals[j] += 1.0
                 investido_vals[j] = 0.0
             else:
-                equity = shares * b_t
-                pico_trade = max(pico_trade, max_n)
-                investido_vals[j] = 1.0
+                if not em_posicao and sig == 1.0 and not cooldown:
+                    if self.execucao == "abertura":
+                        taxa_in = _calcular_taxa(equity, ab_b, vol_k)
+                        custo_aquisicao = equity
+                        shares = (equity * (1.0 - taxa_in)) / ab_b
+                        preco_entrada_nat = ab_n
+                        pico_trade = ab_n
+                        compras_dict[dt] = ab_n
+                    else:
+                        taxa_in = _calcular_taxa(equity, b_prev, vol_k)
+                        custo_aquisicao = equity
+                        shares = (equity * (1.0 - taxa_in)) / b_prev
+                        preco_entrada_nat = n_prev
+                        pico_trade = n_prev
+                        compras_dict[dt_prev] = n_prev
+                    em_posicao = True
+                    entradas += 1
+                    trocas_vals[j] += 1.0
+
+                if not em_posicao:
+                    equity *= 1.0 + rf_t
+                    investido_vals[j] = 0.0
+                else:
+                    gatilhos: list[float] = []
+                    if self.stop_loss is not None:
+                        gatilhos.append(preco_entrada_nat * (1.0 - self.stop_loss))
+                    if self.trailing_stop is not None:
+                        gatilhos.append(pico_trade * (1.0 - self.trailing_stop))
+                    if self.atr_mult is not None and not np.isnan(atr_prev) and atr_prev > 0.0:
+                        gatilhos.append(pico_trade - self.atr_mult * atr_prev)
+                    gatilho = max(gatilhos) if gatilhos else -np.inf
+
+                    if ab_n <= gatilho:
+                        preco_gap_base = ab_b if not np.isnan(ab_b_raw) else ab_n * fx_k
+                        equity = _fechar_posicao(preco_gap_base, ab_n, vol_k, dt)
+                        em_posicao = False
+                        shares = 0.0
+                        custo_aquisicao = 0.0
+                        cooldown = True
+                        stops += 1
+                        trocas_vals[j] += 1.0
+                        equity *= 1.0 + rf_t
+                        investido_vals[j] = 0.0
+                    elif min_n <= gatilho:
+                        equity = _fechar_posicao(gatilho * fx_k, gatilho, vol_k, dt)
+                        em_posicao = False
+                        shares = 0.0
+                        custo_aquisicao = 0.0
+                        cooldown = True
+                        stops += 1
+                        trocas_vals[j] += 1.0
+                        investido_vals[j] = 0.0
+                    else:
+                        equity = shares * b_t
+                        pico_trade = max(pico_trade, max_n)
+                        investido_vals[j] = 1.0
+
+            eh_ultima_barra = k == len(idx) - 1
+            prox_mes = (idx[k + 1].year, idx[k + 1].month) if not eh_ultima_barra else None
+            if eh_ultima_barra:
+                _liquidar_todos_meses()
+            elif prox_mes != mes_dt and (self.execucao == "abertura" or not em_posicao):
+                _liquidar_mes(mes_dt)
 
             ret_est_vals[j] = equity / eq_prev - 1.0 if eq_prev > 0.0 else 0.0
 
@@ -757,9 +826,31 @@ class Backtester:
             mensagens.append(
                 "Ativos de moedas diferentes sem conversão: a CARTEIRA mistura moedas distintas."
             )
+        ausentes: list[str] = []
+        if self.aliquota_ir <= 0.0:
+            ausentes.append("imposto de renda")
+        if self.slippage_base <= 0.0 and self.impacto_volume <= 0.0:
+            ausentes.append("spread/slippage")
+
+        ativos: list[str] = []
+        if self.aliquota_ir > 0.0:
+            ativos.append(f"IR ({self.aliquota_ir * 100.0:.2g}%)")
+        if self.slippage_base > 0.0 or self.impacto_volume > 0.0:
+            partes_slip: list[str] = []
+            if self.slippage_base > 0.0:
+                partes_slip.append(f"base {self.slippage_base * 100.0:.2g}%")
+            if self.impacto_volume > 0.0:
+                partes_slip.append(f"impacto de volume {self.impacto_volume:g}")
+            ativos.append(f"spread/slippage ({', '.join(partes_slip)})")
+
+        partes_lim = ["simulação long-only"]
+        if ausentes:
+            partes_lim.append(f"sem {', '.join(ausentes)}")
+        if ativos:
+            partes_lim.append(f"com {', '.join(ativos)} ativos")
+        partes_lim.append("sem correção de viés de sobrevivência")
         mensagens.append(
-            "Limitações: simulação long-only, sem imposto de renda, spread/slippage ou viés de sobrevivência "
-            "(detalhes em docs/LIMITATIONS.md)."
+            f"Limitações: {'; '.join(partes_lim)} (detalhes em docs/LIMITATIONS.md)."
         )
         return mensagens
 
@@ -812,47 +903,69 @@ class Backtester:
             }
 
         if len(self.resultados) >= 2:
-            est_df = pd.concat({t: r["estrategia"] for t, r in self.resultados.items()}, axis=1).dropna()
-            if len(est_df) >= min_barras:
-                idx_comum = est_df.index
-                bh_cols = {}
-                for t, r in self.resultados.items():
-                    s_bh = r["r_bruto"].reindex(idx_comum).copy()
-                    if self.execucao == "abertura":
-                        s_bh.iloc[0] = (1.0 - self.custo) * (1.0 + r["intra"].reindex(idx_comum).iloc[0]) - 1.0
-                    else:
-                        s_bh.iloc[0] = (1.0 - self.custo) * (1.0 + s_bh.iloc[0]) - 1.0
-                    bh_cols[t] = s_bh
-                bh_df = pd.DataFrame(bh_cols, index=idx_comum)
+            inicio_comum = max(r["estrategia"].index[0] for r in self.resultados.values())
+            eq_est_cols: dict[str, pd.Series] = {}
+            for t, r in self.resultados.items():
+                s_ret = r["estrategia"].loc[r["estrategia"].index >= inicio_comum]
+                if not s_ret.empty:
+                    eq_est_cols[t] = (1.0 + s_ret).cumprod()
 
-                eq_est_cart = (1.0 + est_df).cumprod().mean(axis=1)
-                eq_bh_cart = (1.0 + bh_df).cumprod().mean(axis=1)
-                ret_est_cart = eq_est_cart.pct_change()
+            eq_est_df = (
+                pd.concat(eq_est_cols, axis=1, sort=True).ffill().fillna(1.0)
+                if len(eq_est_cols) == len(self.resultados)
+                else pd.DataFrame()
+            )
+            if len(eq_est_df) >= min_barras:
+                idx_comum = eq_est_df.index
+                eq_est_cart = eq_est_df.mean(axis=1)
+                ret_est_cart = eq_est_cart.pct_change().fillna(0.0)
                 ret_est_cart.iloc[0] = eq_est_cart.iloc[0] - 1.0
-                ret_bh_cart = eq_bh_cart.pct_change()
+
+                eq_bh_cols: dict[str, pd.Series] = {}
+                for t, r in self.resultados.items():
+                    s_r = r["r_bruto"].loc[r["r_bruto"].index >= inicio_comum].copy()
+                    if s_r.empty:
+                        continue
+                    if self.execucao == "abertura":
+                        s_intra = r["intra"].reindex(s_r.index)
+                        s_r.iloc[0] = (1.0 - self.custo) * (1.0 + s_intra.iloc[0]) - 1.0
+                    else:
+                        s_r.iloc[0] = (1.0 - self.custo) * (1.0 + s_r.iloc[0]) - 1.0
+                    eq_bh_cols[t] = (1.0 + s_r).cumprod()
+                eq_bh_df = pd.concat(eq_bh_cols, axis=1, sort=True).reindex(idx_comum).ffill().fillna(1.0)
+                eq_bh_cart = eq_bh_df.mean(axis=1)
+                ret_bh_cart = eq_bh_cart.pct_change().fillna(0.0)
                 ret_bh_cart.iloc[0] = eq_bh_cart.iloc[0] - 1.0
 
-                rf_df = pd.concat({t: r["rf"] for t, r in self.resultados.items()}, axis=1)
-                rf_med = rf_df.reindex(idx_comum).mean(axis=1)
+                rf_df = pd.concat({t: r["rf"] for t, r in self.resultados.items()}, axis=1, sort=True)
+                rf_med = rf_df.reindex(idx_comum).fillna(0.0).mean(axis=1)
 
                 trocas_df = (
-                    pd.concat({t: r["trocas"] for t, r in self.resultados.items()}, axis=1)
+                    pd.concat({t: r["trocas"] for t, r in self.resultados.items()}, axis=1, sort=True)
                     .reindex(idx_comum)
                     .fillna(0.0)
                 )
                 turnover_cart = float(trocas_df.mean(axis=1).mean() * self.a.fator)
 
-                bench_cols = {
-                    t: r["benchmark"].reindex(idx_comum)
-                    for t, r in self.resultados.items()
-                    if r["benchmark"] is not None
-                }
+                eq_bench_cols: dict[str, pd.Series] = {}
+                for t, r in self.resultados.items():
+                    if r["benchmark"] is None:
+                        continue
+                    s_b = r["benchmark"].dropna()
+                    s_b = s_b.loc[s_b.index >= inicio_comum]
+                    if not s_b.empty:
+                        eq_bench_cols[t] = (1.0 + s_b).cumprod()
                 ret_bench_cart: pd.Series | None = None
-                if bench_cols:
-                    bench_df = pd.DataFrame(bench_cols, index=idx_comum).dropna()
-                    if len(bench_df) >= 2:
-                        eq_bench_cart = (1.0 + bench_df).cumprod().mean(axis=1)
-                        ret_bench_cart = eq_bench_cart.pct_change()
+                if eq_bench_cols:
+                    eq_bench_df = (
+                        pd.concat(eq_bench_cols, axis=1, sort=True)
+                        .reindex(idx_comum)
+                        .ffill()
+                        .fillna(1.0)
+                    )
+                    if len(eq_bench_df) >= 2:
+                        eq_bench_cart = eq_bench_df.mean(axis=1)
+                        ret_bench_cart = eq_bench_cart.pct_change().fillna(0.0)
                         ret_bench_cart.iloc[0] = eq_bench_cart.iloc[0] - 1.0
 
                 self.carteira = {"estrategia": ret_est_cart, "bh": ret_bh_cart, "rf": rf_med}
@@ -863,7 +976,7 @@ class Backtester:
                 b = self._metricas(self.carteira["bh"], rf_med)
                 mb_cart = self._metricas_benchmark(ret_est_cart, ret_bench_cart)
                 linhas["CARTEIRA (peso igual)"] = {
-                    "Anos": round(self._anos(est_df), 1),
+                    "Anos": round(self._anos(ret_est_cart), 1),
                     "CAGR_Estrat_%": e["cagr"] * 100.0,
                     "CAGR_BH_%": b["cagr"] * 100.0,
                     "Sharpe_Estrat": e["sharpe"],

@@ -441,8 +441,9 @@ class AnalistaQuantitativo:
         if not self.tickers:
             raise ValueError("Nenhum ticker válido foi encontrado.")
 
+        prev_close = precos.apply(lambda s: s.dropna().shift(1).reindex(precos.index))
         abertura = abertura.reindex(index=precos.index, columns=precos.columns)
-        abertura = abertura.where(abertura > 0).fillna(precos.ffill(limit=2).shift(1)).fillna(precos)
+        abertura = abertura.where(abertura > 0).fillna(prev_close).fillna(precos)
         abertura = abertura.where(precos.notna())
 
         maxima = maxima.reindex(index=precos.index, columns=precos.columns)
@@ -451,7 +452,11 @@ class AnalistaQuantitativo:
         minima = minima.reindex(index=precos.index, columns=precos.columns)
         minima = minima.where(minima > 0).fillna(np.minimum(precos, abertura)).where(precos.notna())
 
-        volume = volume.reindex(index=precos.index, columns=self.tickers).fillna(0.0)
+        volume = (
+            volume.reindex(index=precos.index, columns=self.tickers)
+            .fillna(0.0)
+            .where(precos[self.tickers].notna())
+        )
 
         # Escala de subunidades (ex.: GBp -> GBP) aplicada apenas aos preços, nunca ao volume
         escala = pd.Series({c: self.escala_de.get(c, 1.0) for c in precos.columns})
@@ -516,17 +521,21 @@ class AnalistaQuantitativo:
             )
 
         self.tickers = tickers_ok
-        self.precos_nativos = nat_p[tickers_ok].ffill(limit=2)
-        self.abertura_nativa = nat_a[tickers_ok].ffill(limit=2)
-        self.maxima_nativa = nat_max[tickers_ok].ffill(limit=2)
-        self.minima_nativa = nat_min[tickers_ok].ffill(limit=2)
-        self.dados_precos = precos_base.ffill(limit=2)
-        self.dados_abertura = abertura_base.ffill(limit=2)
-        self.dados_maxima = maxima_base.ffill(limit=2)
-        self.dados_minima = minima_base.ffill(limit=2)
+        self.precos_nativos = nat_p[tickers_ok]
+        self.abertura_nativa = nat_a[tickers_ok]
+        self.maxima_nativa = nat_max[tickers_ok]
+        self.minima_nativa = nat_min[tickers_ok]
+        self.dados_precos = precos_base
+        self.dados_abertura = abertura_base
+        self.dados_maxima = maxima_base
+        self.dados_minima = minima_base
         self.dados_volume = volume[tickers_ok]
-        self.precos_benchmarks = bench_base.ffill(limit=2)
-        self.retornos = self.dados_precos.pct_change(fill_method=None).iloc[1:].dropna(how="all")
+        self.precos_benchmarks = bench_base
+        ret_cols = {
+            c: self.dados_precos[c].dropna().pct_change().reindex(self.dados_precos.index)
+            for c in self.dados_precos.columns
+        }
+        self.retornos = pd.DataFrame(ret_cols, index=self.dados_precos.index).iloc[1:].dropna(how="all")
 
         logger.info("Montando dados fundamentalistas...")
         fundamentos = {}
@@ -622,7 +631,11 @@ class AnalistaQuantitativo:
 
     def _betas(self, retornos_ativos: pd.DataFrame) -> pd.Series:
         betas = {}
-        retornos_bench = self.precos_benchmarks.pct_change(fill_method=None)
+        ret_bench_cols = {
+            b: self.precos_benchmarks[b].dropna().pct_change().reindex(self.precos_benchmarks.index)
+            for b in self.precos_benchmarks.columns
+        }
+        retornos_bench = pd.DataFrame(ret_bench_cols, index=self.precos_benchmarks.index)
         for t in retornos_ativos.columns:
             b = self.benchmark_de(t)
             if b not in retornos_bench.columns or b == t:

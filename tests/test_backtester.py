@@ -1,5 +1,7 @@
 """Testes de integridade do Backtester: métricas, look-ahead, gap de abertura e sanidade vs B&H."""
 
+import logging
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -396,8 +398,9 @@ def test_ir_compensacao_prejuizo_e_isencao_mensal():
     equity_is = 15_000.0 * (1.0 + res_is["estrategia"]).prod()
     assert np.isclose(equity_is, 21_825.0, atol=1e-9)
 
-    # 2b) Prejuízo no mesmo mês de um lucro isento anterior (estourando o limite mensal de vendas)
-    # não deve cobrar IR na operação encerrada no prejuízo.
+    # 2b) Prejuízo no mesmo mês de um lucro anterior (estourando o limite mensal de vendas)
+    # consolida o resultado líquido mensal (+3_000 - 1_800 = +1_200) e cobra IR sobre o lucro líquido do mês,
+    # sem contaminar ret_trades individuais.
     idx_pm = pd.to_datetime(
         [
             "2025-01-02",
@@ -405,9 +408,9 @@ def test_ir_compensacao_prejuizo_e_isencao_mensal():
             "2025-01-06",  # inicio (pos=0)
             "2025-01-07",  # sinal compra 1 (110 > 100)
             "2025-01-08",  # compra 1 a 100; fecha 105 (< 110 -> pos=0)
-            "2025-01-09",  # vende 1 a 120 (venda=18_000 <= 20_000 -> lucro +3_000 isento); fecha 120 (> 105 -> pos=1)
+            "2025-01-09",  # vende 1 a 120 (venda=18_000 <= 20_000 -> lucro +3_000); fecha 120 (> 105 -> pos=1)
             "2025-01-10",  # compra 2 a 120; fecha 115 (< 120 -> pos=0)
-            "2025-01-13",  # vende 2 a 108 (venda=16_200, mês=34_200 > 20_000, prejuízo -1_800 -> IR=0)
+            "2025-01-13",  # vende 2 a 108 (venda=16_200, mês=34_200 > 20_000, prejuízo -1_800 -> líquido +1_200)
         ]
     )
     close_pm = pd.Series([100.0, 100.0, 100.0, 110.0, 105.0, 120.0, 115.0, 108.0], index=idx_pm)
@@ -428,9 +431,13 @@ def test_ir_compensacao_prejuizo_e_isencao_mensal():
     )
     res_pm = bt_pm._rodar_ativo("TEST", min_barras=3)
     assert res_pm is not None
-    assert np.isclose(res_pm["ir_pago"], 0.0, atol=1e-9)
+    # Resultado líquido de janeiro = +3_000 - 1_800 = +1_200; vendas = 34_200 > 20_000 => IR = 180
+    assert np.isclose(res_pm["ir_pago"], 180.0, atol=1e-9)
     equity_pm = 15_000.0 * (1.0 + res_pm["estrategia"]).prod()
-    assert np.isclose(equity_pm, 16_200.0, atol=1e-9)
+    assert np.isclose(equity_pm, 16_020.0, atol=1e-9)
+    # ret_trades individuais permanecem +20% e -10% (win_rate=50%, payoff=2.0)
+    assert np.isclose(res_pm["win_rate"], 50.0, atol=1e-9)
+    assert np.isclose(res_pm["payoff"], 2.0, atol=1e-9)
 
     # 3) Múltiplos stops simultâneos: saída ocorre no maior gatilho ativo
     idx_m = pd.date_range("2025-01-06", periods=8, freq="W-MON")
@@ -751,6 +758,345 @@ def test_backtester_avaliar_significancia():
     assert list(sig1.columns) == ["Sharpe_Obs", "IC_Inf", "IC_Sup", "P_Valor", "Tamanho_Bloco"]
     assert np.isclose(sig1.loc["AAA", "Sharpe_Obs"], bt.resultados["AAA"]["m_est"]["sharpe"], atol=1e-12)
     assert (sig1["IC_Inf"] <= sig1["IC_Sup"]).all()
+
+
+def test_carteira_calendarios_distintos_b3_eua_preserva_retornos_sem_ffill_ohlc(monkeypatch):
+    """Achado #1: CARTEIRA (B3 x EUA em 1d) preserva saltos em feriados sem dropna nem ffill nos OHLC."""
+    idx = pd.bdate_range("2025-01-02", periods=30)
+    feriado_us = idx[15]  # EUA fechado, B3 sobe +20%
+    feriado_b3 = idx[20]  # B3 fechada, EUA sobe +25%
+
+    # Tendência estritamente crescente garante sinal SMA=1 durante toda a janela após warmup
+    petr_c = pd.Series(30.0 * np.cumprod(np.full(len(idx), 1.005)), index=idx)
+    aapl_c = pd.Series(100.0 * np.cumprod(np.full(len(idx), 1.005)), index=idx)
+    bvsp_c = pd.Series(100_000.0 * np.cumprod(np.full(len(idx), 1.002)), index=idx)
+    gspc_c = pd.Series(5_000.0 * np.cumprod(np.full(len(idx), 1.002)), index=idx)
+
+    petr_c.loc[feriado_us:] *= 1.20
+    bvsp_c.loc[feriado_us:] *= 1.10
+    aapl_c.loc[feriado_b3:] *= 1.25
+    gspc_c.loc[feriado_b3:] *= 1.12
+
+    aapl_c.loc[feriado_us] = np.nan
+    gspc_c.loc[feriado_us] = np.nan
+    petr_c.loc[feriado_b3] = np.nan
+    bvsp_c.loc[feriado_b3] = np.nan
+
+    close_df = pd.DataFrame(
+        {"PETR4.SA": petr_c, "AAPL": aapl_c, "^BVSP": bvsp_c, "^GSPC": gspc_c},
+        index=idx,
+    )
+    open_df = close_df.copy()
+    high_df = close_df * 1.01
+    low_df = close_df * 0.99
+    vol_df = pd.DataFrame(
+        {
+            "PETR4.SA": np.where(petr_c.notna(), 10_000_000.0, np.nan),
+            "AAPL": np.where(aapl_c.notna(), 20_000_000.0, np.nan),
+            "^BVSP": 0.0,
+            "^GSPC": 0.0,
+        },
+        index=idx,
+    )
+    multi = pd.concat(
+        {"Close": close_df, "Open": open_df, "High": high_df, "Low": low_df, "Volume": vol_df},
+        axis=1,
+    )
+
+    monkeypatch.setattr("financas.analista.baixar_precos_yahoo", lambda *a, **kw: multi)
+    monkeypatch.setattr(
+        "financas.analista.buscar_infos_paralelo",
+        lambda tickers: {"PETR4.SA": {"currency": "BRL"}, "AAPL": {"currency": "USD"}},
+    )
+    monkeypatch.setattr(
+        "financas.analista.baixar_cambios",
+        lambda moedas, **kw: (
+            {"BRL": pd.Series(0.20, index=idx)},
+            {"BRL": pd.Series(0.20, index=idx)},
+            [],
+        ),
+    )
+
+    a = AnalistaQuantitativo(
+        tickers=["PETR4.SA", "AAPL"],
+        periodo="1y",
+        intervalo="1d",
+        rsi_janela=3,
+        moeda_base="BRL",
+        taxas_livres_manuais={"BRL": 0.0},
+    )
+    a.extrair_dados()
+
+    # Nenhum ffill sintético nos OHLC nativos
+    assert pd.isna(a.precos_nativos.loc[feriado_b3, "PETR4.SA"])
+    assert pd.isna(a.precos_nativos.loc[feriado_us, "AAPL"])
+
+    bt = Backtester(
+        a,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=2,
+        sma_longa=5,
+        caixa_rende_rf=False,
+        execucao="fechamento",
+    )
+    bt.executar(min_barras=10)
+    assert bt.carteira is not None
+
+    # Cada ativo roda somente nos seus pregões reais (sem barra sintética no próprio feriado)
+    assert feriado_b3 not in bt.resultados["PETR4.SA"]["estrategia"].index
+    assert feriado_us not in bt.resultados["AAPL"]["estrategia"].index
+
+    # A carteira mantém ambos os feriados no calendário unificado (sem dropna sobre retornos)
+    ret_cart = bt.carteira["estrategia"]
+    assert feriado_us in ret_cart.index
+    assert feriado_b3 in ret_cart.index
+
+    # O retorno composto final da carteira deve coincidir exatamente com a média 1/N dos patrimônios
+    inicio_comum = max(r["estrategia"].index[0] for r in bt.resultados.values())
+    eq_petr = (1.0 + bt.resultados["PETR4.SA"]["estrategia"].loc[inicio_comum:]).prod()
+    eq_aapl = (1.0 + bt.resultados["AAPL"]["estrategia"].loc[inicio_comum:]).prod()
+    eq_cart_esperado = 0.5 * (eq_petr + eq_aapl)
+    eq_cart_obs = (1.0 + ret_cart).prod()
+    assert np.isclose(eq_cart_obs, eq_cart_esperado, atol=1e-12)
+
+    # Mesmo princípio preservado em Buy & Hold e Benchmark da carteira
+    eq_bh_petr = (1.0 + bt.resultados["PETR4.SA"]["r_bruto"].loc[inicio_comum:]).prod()
+    eq_bh_aapl = (1.0 + bt.resultados["AAPL"]["r_bruto"].loc[inicio_comum:]).prod()
+    assert np.isclose((1.0 + bt.carteira["bh"]).prod(), 0.5 * (eq_bh_petr + eq_bh_aapl), atol=1e-12)
+    assert "benchmark" in bt.carteira
+    eq_b_petr = (1.0 + bt.resultados["PETR4.SA"]["benchmark"].dropna().loc[inicio_comum:]).prod()
+    eq_b_aapl = (1.0 + bt.resultados["AAPL"]["benchmark"].dropna().loc[inicio_comum:]).prod()
+    assert np.isclose((1.0 + bt.carteira["benchmark"]).prod(), 0.5 * (eq_b_petr + eq_b_aapl), atol=1e-12)
+
+
+def test_ir_apuracao_mensal_lucro_liquido_sem_credito_falso_e_ret_trades_isolado():
+    """Achado #2: liquidação mensal consolida lucro/prejuízo do mês sem gerar crédito falso para o mês seguinte."""
+    idx = pd.to_datetime(
+        [
+            "2025-01-02",
+            "2025-01-03",
+            "2025-01-06",  # inicio (pos=0)
+            "2025-01-07",  # sinal compra 1 (110 > 100)
+            "2025-01-08",  # compra 1 a 100 (15_000 -> 150 ações); fecha 105 (< 110 -> pos=0)
+            "2025-01-09",  # vende 1 a 120 (venda=18_000, lucro=+3_000); fecha 120 (> 105 -> pos=1)
+            "2025-01-10",  # compra 2 a 120 (18_000 -> 150 ações); fecha 115 (< 120 -> pos=0)
+            "2025-01-13",  # vende 2 a 108 (venda=16_200, prejuízo=-1_800; jan vendas=34_200, liq=+1_200 -> IR=180)
+            "2025-02-03",  # sinal compra 3 (112 > 108)
+            "2025-02-04",  # compra 3 a 100 (caixa pós-IR=16_020); fecha 105 (< 112 -> pos=0)
+            "2025-02-10",  # vende 3 a 130 (venda=20_826 > 20_000, lucro=+4_806 -> IR integral 15%=720.90)
+        ]
+    )
+    close = pd.Series([100.0, 100.0, 100.0, 110.0, 105.0, 120.0, 115.0, 108.0, 112.0, 105.0, 105.0], index=idx)
+    abert = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0, 120.0, 120.0, 108.0, 108.0, 100.0, 130.0], index=idx)
+
+    a = _analista_sintetico(close, abert, intervalo="1d")
+    a.rsi_janela = 2
+    bt = Backtester(
+        a,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        capital_inicial=15_000.0,
+        aliquota_ir=0.15,
+        isencao_mensal_ir=20_000.0,
+    )
+    res = bt._rodar_ativo("TEST", min_barras=3)
+    assert res is not None
+
+    # Janeiro paga 15% de +1_200 = 180 (prejuizo_acumulado fica 0).
+    # Fevereiro entra com 16_020 -> vende por 20_826 (+4_806) -> paga 15% integral = 720.90 (sem crédito falso!).
+    ir_jan = 180.0
+    ir_fev = 0.15 * (16_020.0 * 0.30)
+    assert np.isclose(res["ir_pago"], ir_jan + ir_fev, atol=1e-9)
+
+    equity_final = 15_000.0 * (1.0 + res["estrategia"]).prod()
+    assert np.isclose(equity_final, 16_020.0 * 1.30 - ir_fev, atol=1e-9)
+
+    # ret_trades individuais: [+20%, -10%, +30%] -> win_rate = 66.67%, payoff = mean(0.20, 0.30) / 0.10 = 2.5
+    assert np.isclose(res["win_rate"], (2.0 / 3.0) * 100.0, atol=1e-9)
+    assert np.isclose(res["payoff"], 2.5, atol=1e-9)
+
+
+def test_sem_look_ahead_slippage_volume_e_cambio_stop_intrabarra():
+    """Achado #4: slippage por volume usa liquidez causal e stop intrabarra usa câmbio causal (fx_open/fx_prev)."""
+    idx = pd.date_range("2025-01-06", periods=8, freq="W-MON")
+
+    # 1) Salto de volume na própria barra k (idx[4]) com execucao="abertura" em 1wk não pode alterar slippage de k
+    close_v = pd.Series([100.0, 100.0, 100.0, 110.0, 110.0, 105.0, 105.0, 105.0], index=idx)
+    abert_v = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0, 110.0, 100.0, 100.0], index=idx)
+    vol_const = pd.Series(2_000.0, index=idx)
+    vol_salto_k = vol_const.copy()
+    vol_salto_k.loc[idx[4]] = 5_000_000.0  # salto contemporâneo na barra de entrada
+
+    a_v1 = _analista_sintetico(close_v, abert_v, volume=vol_const, intervalo="1wk")
+    a_v1.rsi_janela = 2
+    a_v2 = _analista_sintetico(close_v, abert_v, volume=vol_salto_k, intervalo="1wk")
+    a_v2.rsi_janela = 2
+
+    params_v = dict(
+        estrategia="sma",
+        custo=0.001,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        slippage_base=0.002,
+        impacto_volume=0.1,
+        capital_inicial=100_000.0,
+    )
+    res_v1 = Backtester(a_v1, **params_v)._rodar_ativo("TEST", min_barras=3)
+    res_v2 = Backtester(a_v2, **params_v)._rodar_ativo("TEST", min_barras=3)
+    assert res_v1 is not None and res_v2 is not None
+    # Entrada em idx[4] deve ser idêntica (usa volume anterior = 2_000, nunca o volume futuro de idx[4])
+    assert np.isclose(res_v1["estrategia"].loc[idx[4]], res_v2["estrategia"].loc[idx[4]], atol=1e-12)
+
+    # 2) Câmbio em stop intrabarra: alteração de fx_close na barra do stop não pode alterar o preço de saída
+    close_n = pd.Series([100.0, 100.0, 100.0, 110.0, 112.0, 115.0, 120.0, 125.0], index=idx)
+    abert_n = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0, 112.0, 115.0, 120.0], index=idx)
+    max_n = pd.Series([100.0, 100.0, 100.0, 110.0, 112.0, 115.0, 120.0, 125.0], index=idx)
+    min_n = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0, 85.0, 115.0, 120.0], index=idx)
+
+    fx_open = pd.Series([5.0, 5.0, 5.0, 5.0, 5.0, 5.2, 5.2, 5.2], index=idx)
+    fx_close_normal = pd.Series([5.0, 5.0, 5.0, 5.0, 5.0, 5.2, 5.2, 5.2], index=idx)
+    fx_close_salto = fx_close_normal.copy()
+    fx_close_salto.loc[idx[5]] = 10.0  # câmbio dobra no fechamento da barra do stop
+
+    def _analista_fx(fx_c: pd.Series, com_abertura: bool = True) -> AnalistaQuantitativo:
+        an = AnalistaQuantitativo(["AAPL"], periodo="1y", intervalo="1wk", moeda_base="BRL")
+        an.moeda_efetiva = "BRL"
+        an.mercado_de = {"AAPL": "US"}
+        an.moeda_de = {"AAPL": "USD"}
+        an.escala_de = {"AAPL": 1.0}
+        an.precos_nativos = pd.DataFrame({"AAPL": close_n}, index=idx)
+        an.dados_precos = pd.DataFrame({"AAPL": close_n * fx_c}, index=idx)
+        if com_abertura:
+            an.abertura_nativa = pd.DataFrame({"AAPL": abert_n}, index=idx)
+            an.dados_abertura = pd.DataFrame({"AAPL": abert_n * fx_open}, index=idx)
+        an.maxima_nativa = pd.DataFrame({"AAPL": max_n}, index=idx)
+        an.minima_nativa = pd.DataFrame({"AAPL": min_n}, index=idx)
+        an.dados_maxima = pd.DataFrame({"AAPL": max_n * fx_c}, index=idx)
+        an.dados_minima = pd.DataFrame({"AAPL": min_n * fx_c}, index=idx)
+        an.taxas_livres = pd.DataFrame({"AAPL": pd.Series(0.0, index=idx)}, index=idx)
+        an.rsi_janela = 2
+        return an
+
+    params_fx = dict(
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        stop_loss=0.10,
+    )
+    res_fx1 = Backtester(_analista_fx(fx_close_normal), **params_fx)._rodar_ativo("AAPL", min_barras=3)
+    res_fx2 = Backtester(_analista_fx(fx_close_salto), **params_fx)._rodar_ativo("AAPL", min_barras=3)
+    assert res_fx1 is not None and res_fx2 is not None
+    # Stop em idx[5] aciona em gatilho=90; saída em BRL usa fx_open=5.2 -> 468.0 (vs 112*5.0=560.0)
+    esperado_stop = (90.0 * 5.2) / (112.0 * 5.0) - 1.0
+    assert np.isclose(res_fx1["estrategia"].loc[idx[5]], esperado_stop, atol=1e-12)
+    assert np.isclose(res_fx2["estrategia"].loc[idx[5]], esperado_stop, atol=1e-12)
+
+    # Sem abertura (execucao="fechamento"), fallback deve usar fx_prev=5.0, nunca fx_close=10.0
+    params_fx_fech = dict(params_fx, execucao="fechamento")
+    res_fx_f1 = Backtester(_analista_fx(fx_close_normal, com_abertura=False), **params_fx_fech)._rodar_ativo(
+        "AAPL", min_barras=3
+    )
+    res_fx_f2 = Backtester(_analista_fx(fx_close_salto, com_abertura=False), **params_fx_fech)._rodar_ativo(
+        "AAPL", min_barras=3
+    )
+    assert res_fx_f1 is not None and res_fx_f2 is not None
+    assert np.isclose(res_fx_f1["estrategia"].loc[idx[5]], res_fx_f2["estrategia"].loc[idx[5]], atol=1e-12)
+
+
+def test_slippage_volume_zero_fallback_causal_e_penalidade_conservadora(caplog):
+    """Achado #5: Volume == 0 com impacto_volume > 0 não zera slippage; usa fallback causal ou penalidade."""
+    idx = pd.date_range("2025-01-06", periods=8, freq="W-MON")
+    close = pd.Series([100.0, 100.0, 100.0, 110.0, 110.0, 105.0, 105.0, 105.0], index=idx)
+    abert = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0, 110.0, 100.0, 100.0], index=idx)
+
+    vol_const = pd.Series(2_000.0, index=idx)
+    vol_com_zeros = vol_const.copy()
+    vol_com_zeros.loc[idx[3]] = 0.0
+    vol_com_zeros.loc[idx[4]] = 0.0
+    vol_tudo_zero = pd.Series(0.0, index=idx)
+
+    params = dict(
+        estrategia="sma",
+        custo=0.001,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        slippage_base=0.002,
+        impacto_volume=0.1,
+        capital_inicial=100_000.0,
+    )
+
+    # 1) Com histórico positivo anterior (idx[2]=2_000), zeros em idx[3..4] mantêm continuidade causal
+    a_const = _analista_sintetico(close, abert, volume=vol_const)
+    a_const.rsi_janela = 2
+    a_zero = _analista_sintetico(close, abert, volume=vol_com_zeros)
+    a_zero.rsi_janela = 2
+
+    res_const = Backtester(a_const, **params)._rodar_ativo("TEST", min_barras=3)
+    res_zero = Backtester(a_zero, **params)._rodar_ativo("TEST", min_barras=3)
+    assert res_const is not None and res_zero is not None
+    assert np.isclose(res_zero["estrategia"].loc[idx[4]], res_const["estrategia"].loc[idx[4]], atol=1e-12)
+
+    # 2) Sem nenhum histórico positivo (volume todo 0): emite logger.warning e aplica penalidade conservadora
+    a_sem_vol = _analista_sintetico(close, abert, volume=vol_tudo_zero)
+    a_sem_vol.rsi_janela = 2
+    with caplog.at_level(logging.WARNING, logger="financas.backtester"):
+        res_sem_vol = Backtester(a_sem_vol, **params)._rodar_ativo("TEST", min_barras=3)
+    assert res_sem_vol is not None
+    assert any(rec.levelno == logging.WARNING for rec in caplog.records)
+    # Sem zerar o impacto: taxa conservadora = custo(0.001) + slippage_base(0.002) + impacto(0.1) = 0.103
+    esperado_conservador = (1.0 - 0.103) * (110.0 / 100.0) - 1.0
+    assert np.isclose(res_sem_vol["estrategia"].loc[idx[4]], esperado_conservador, atol=1e-12)
+
+
+def test_avisos_dinamicos_e_calmar_tolerancia_ruido():
+    """Achado #15: Backtester.avisos() reflete IR/slippage ativos e calmar usa tolerância max_dd < -1e-12."""
+    idx = pd.date_range("2024-01-01", periods=10, freq="W-MON")
+    a = _analista_sintetico(pd.Series(100.0, index=idx))
+
+    # 1) Calmar ignora ruído numérico de ponto flutuante (max_dd = -1e-15 > -1e-12)
+    bt_base = Backtester(a, estrategia="sma", custo=0.0, caixa_rende_rf=False)
+    m_ruido = bt_base._metricas(pd.Series([0.05, -1e-15, 0.05], index=idx[:3]), 0.0)
+    assert m_ruido["max_dd_duracao"] == 0
+    assert np.isnan(m_ruido["calmar"])
+
+    m_real = bt_base._metricas(pd.Series([0.05, -0.05, 0.05], index=idx[:3]), 0.0)
+    assert np.isfinite(m_real["calmar"])
+    assert np.isclose(m_real["calmar"], m_real["cagr"] / 0.05, atol=1e-12)
+
+    # 2) avisos() dinâmico conforme IR e spread/slippage
+    texto_sem = " ".join(bt_base.avisos()).lower()
+    assert "sem imposto de renda" in texto_sem
+    assert "spread/slippage" in texto_sem
+
+    bt_ir = Backtester(a, estrategia="sma", custo=0.0, caixa_rende_rf=False, aliquota_ir=0.15)
+    texto_ir = " ".join(bt_ir.avisos()).lower()
+    assert "sem imposto de renda" not in texto_ir
+    assert "ir" in texto_ir
+    assert "sem spread/slippage" in texto_ir
+
+    bt_slip = Backtester(a, estrategia="sma", custo=0.0, caixa_rende_rf=False, slippage_base=0.002)
+    texto_slip = " ".join(bt_slip.avisos()).lower()
+    assert "sem spread/slippage" not in texto_slip
+    assert "sem imposto de renda" in texto_slip
+
+    bt_ambos = Backtester(
+        a, estrategia="sma", custo=0.0, caixa_rende_rf=False, aliquota_ir=0.15, impacto_volume=0.1
+    )
+    texto_ambos = " ".join(bt_ambos.avisos()).lower()
+    assert "sem imposto de renda" not in texto_ambos
+    assert "sem spread/slippage" not in texto_ambos
 
 
 @pytest.mark.network
