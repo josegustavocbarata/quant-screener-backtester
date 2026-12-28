@@ -13,3 +13,5 @@ data/
 !tests/fixtures/*.csv
 
 .venv/
+
+.coverage
