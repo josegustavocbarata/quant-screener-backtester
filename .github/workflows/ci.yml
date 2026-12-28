@@ -2,22 +2,34 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/**"]
   pull_request:
+    branches: [main]
 
 jobs:
-  test:
+  lint-and-test:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Baixar código do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-      - name: Instalar dependências
+          python-version: ${{ matrix.python-version }}
+          cache: "pip"
+
+      - name: Instalar pacote e dependências de desenvolvimento
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
-      - name: Lint (ruff)
+
+      - name: Verificar lint (Ruff)
         run: ruff check src tests
-      - name: Testes unitários (offline)
-        run: pytest -m "not network"
+
+      - name: Rodar suíte de testes offline (Pytest)
+        run: pytest -v -m "not network"
