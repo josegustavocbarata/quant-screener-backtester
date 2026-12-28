@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,18 @@ from financas.mercados import FATORES, MOEDAS_SUPORTADAS
 
 ESTRATEGIAS_VALIDAS = ("sma", "rsi", "sma_rsi")
 EXECUCOES_VALIDAS = ("abertura", "fechamento")
+MODOS_WALKFORWARD_VALIDOS = ("rolling", "anchored")
+CRITERIOS_WALKFORWARD_VALIDOS = ("sharpe", "retorno_total", "calmar", "sortino")
+PARAMETROS_GRADE_WALKFORWARD = (
+    "sma_curta",
+    "sma_longa",
+    "rsi_entrada",
+    "rsi_saida",
+    "stop_loss",
+    "trailing_stop",
+    "atr_mult",
+    "atr_janela",
+)
 _RE_PERIODO = re.compile(r"^(?:[1-9]\d*(?:d|wk|mo|y)|ytd|max)$")
 
 
@@ -216,6 +229,106 @@ class ConfigBacktest:
         self.isencao_mensal_ir = _validar_float_finito(self.isencao_mensal_ir, "isencao_mensal_ir")
         if self.isencao_mensal_ir < 0.0:
             raise ValueError("`isencao_mensal_ir` deve ser >= 0.")
+
+
+@dataclass
+class ConfigWalkForward:
+    """Parâmetros validados para validação walk-forward out-of-sample."""
+
+    modo: str = "rolling"
+    janela_treino: int = 52
+    janela_teste: int = 13
+    passo: int | None = None
+    grade_parametros: dict[str, Sequence[Any]] | Sequence[dict[str, Any]] | None = None
+    criterio_selecao: str = "sharpe"
+    min_trades_treino: int = 1
+    n_amostras_bootstrap: int = 1000
+    tamanho_bloco_bootstrap: int | None = None
+    seed_bootstrap: int | None = 42
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.modo, str):
+            raise ValueError(f"`modo` deve ser um de: {MODOS_WALKFORWARD_VALIDOS}")
+        self.modo = self.modo.strip().lower()
+        if self.modo not in MODOS_WALKFORWARD_VALIDOS:
+            raise ValueError(f"`modo` deve ser um de: {MODOS_WALKFORWARD_VALIDOS}")
+
+        self.janela_treino = _validar_int_minimo(self.janela_treino, "janela_treino", 2)
+        self.janela_teste = _validar_int_minimo(self.janela_teste, "janela_teste", 1)
+
+        if self.passo is None:
+            self.passo = self.janela_teste
+        else:
+            self.passo = _validar_int_minimo(self.passo, "passo", 1)
+
+        if not isinstance(self.criterio_selecao, str):
+            raise ValueError(f"`criterio_selecao` deve ser um de: {CRITERIOS_WALKFORWARD_VALIDOS}")
+        self.criterio_selecao = self.criterio_selecao.strip().lower()
+        if self.criterio_selecao not in CRITERIOS_WALKFORWARD_VALIDOS:
+            raise ValueError(f"`criterio_selecao` deve ser um de: {CRITERIOS_WALKFORWARD_VALIDOS}")
+
+        self.min_trades_treino = _validar_int_minimo(self.min_trades_treino, "min_trades_treino", 0)
+        self.n_amostras_bootstrap = _validar_int_minimo(
+            self.n_amostras_bootstrap,
+            "n_amostras_bootstrap",
+            1,
+        )
+        if self.tamanho_bloco_bootstrap is not None:
+            self.tamanho_bloco_bootstrap = _validar_int_minimo(
+                self.tamanho_bloco_bootstrap,
+                "tamanho_bloco_bootstrap",
+                1,
+            )
+        if self.seed_bootstrap is not None:
+            if isinstance(self.seed_bootstrap, bool) or not isinstance(self.seed_bootstrap, int):
+                raise ValueError("`seed_bootstrap` deve ser um inteiro ou None.")
+
+        if self.grade_parametros is not None:
+            self.grade_parametros = self._validar_grade(self.grade_parametros)
+
+    @staticmethod
+    def _validar_grade(
+        grade: dict[str, Sequence[Any]] | Sequence[dict[str, Any]],
+    ) -> dict[str, list[Any]] | list[dict[str, Any]]:
+        if isinstance(grade, dict):
+            if not grade:
+                raise ValueError("`grade_parametros` não pode ser vazia.")
+            grade_norm: dict[str, list[Any]] = {}
+            for chave, valores in grade.items():
+                if not isinstance(chave, str) or chave not in PARAMETROS_GRADE_WALKFORWARD:
+                    raise ValueError(
+                        f"Parâmetro '{chave}' não permitido em `grade_parametros`. "
+                        f"Permitidos: {PARAMETROS_GRADE_WALKFORWARD}"
+                    )
+                if isinstance(valores, (str, bytes)) or not isinstance(valores, Sequence):
+                    raise ValueError(
+                        f"Os valores de `{chave}` em `grade_parametros` devem ser uma sequência não vazia."
+                    )
+                lista_vals = list(valores)
+                if not lista_vals:
+                    raise ValueError(f"A sequência de valores de `{chave}` em `grade_parametros` não pode ser vazia.")
+                grade_norm[chave] = lista_vals
+            return grade_norm
+
+        if isinstance(grade, Sequence) and not isinstance(grade, (str, bytes)):
+            if not grade:
+                raise ValueError("`grade_parametros` não pode ser vazia.")
+            combos_norm: list[dict[str, Any]] = []
+            for item in grade:
+                if not isinstance(item, dict) or not item:
+                    raise ValueError("Cada elemento de `grade_parametros` deve ser um dicionário não vazio.")
+                for chave in item:
+                    if not isinstance(chave, str) or chave not in PARAMETROS_GRADE_WALKFORWARD:
+                        raise ValueError(
+                            f"Parâmetro '{chave}' não permitido em `grade_parametros`. "
+                            f"Permitidos: {PARAMETROS_GRADE_WALKFORWARD}"
+                        )
+                combos_norm.append({k: item[k] for k in sorted(item)})
+            return combos_norm
+
+        raise ValueError(
+            "`grade_parametros` deve ser um dicionário {parametro: [valores]} ou uma sequência de dicionários."
+        )
 
 
 def carregar_config_yaml(caminho: str | Path) -> tuple[ConfigAnalise, ConfigBacktest]:

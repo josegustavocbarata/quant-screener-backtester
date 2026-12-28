@@ -372,7 +372,12 @@ class Backtester:
 
         return self._resumo_trades(ret_trades)
 
-    def _rodar_ativo_eventos(self, ticker: str, min_barras: int = 20) -> dict | None:
+    def _rodar_ativo_eventos(
+        self,
+        ticker: str,
+        min_barras: int = 20,
+        inicio_corte: pd.Timestamp | None = None,
+    ) -> dict | None:
         """Motor bar-a-bar com stops na moeda nativa (sem look-ahead), slippage por liquidez e IR."""
         a = self.a
         base = a.dados_precos[ticker].dropna()
@@ -385,7 +390,7 @@ class Backtester:
             a.rsi_janela + 1,
             self.atr_janela if self.atr_mult is not None else 0,
         )
-        if len(idx) <= warmup:
+        if inicio_corte is None and len(idx) <= warmup:
             return None
 
         if self.caixa_rende_rf and ticker in a.taxas_livres.columns:
@@ -394,9 +399,14 @@ class Backtester:
             rf = pd.Series(0.0, index=idx)
 
         pos = self._posicao(nativo)
-        if pos.notna().sum() < 2:
-            return None
-        inicio = max(pos.first_valid_index(), idx[warmup - 1])
+        if inicio_corte is None:
+            if pos.notna().sum() < 2:
+                return None
+            inicio = max(pos.first_valid_index(), idx[warmup - 1])
+        else:
+            if inicio_corte not in idx:
+                raise ValueError(f"`inicio_corte` ({inicio_corte}) não pertence ao índice do ativo {ticker}.")
+            inicio = inicio_corte
         pos = pos.where(pos.index >= inicio, 0.0).fillna(0.0)
         pos_ef = pos.shift(1).fillna(0.0)
 
@@ -701,9 +711,14 @@ class Backtester:
             "pendente": pendente,
         }
 
-    def _rodar_ativo(self, ticker: str, min_barras: int = 20) -> dict | None:
+    def _rodar_ativo(
+        self,
+        ticker: str,
+        min_barras: int = 20,
+        inicio_corte: pd.Timestamp | None = None,
+    ) -> dict | None:
         if self._usa_motor_eventos():
-            return self._rodar_ativo_eventos(ticker, min_barras=min_barras)
+            return self._rodar_ativo_eventos(ticker, min_barras=min_barras, inicio_corte=inicio_corte)
 
         a = self.a
         base = a.dados_precos[ticker].dropna()
@@ -712,7 +727,7 @@ class Backtester:
         base, nativo = base[idx], nativo[idx]
 
         warmup = max(self.sma_longa, a.rsi_janela + 1)
-        if len(idx) <= warmup:
+        if inicio_corte is None and len(idx) <= warmup:
             return None
 
         if self.caixa_rende_rf and ticker in a.taxas_livres.columns:
@@ -721,9 +736,14 @@ class Backtester:
             rf = pd.Series(0.0, index=idx)
 
         pos = self._posicao(nativo)
-        if pos.notna().sum() < 2:
-            return None
-        inicio = max(pos.first_valid_index(), idx[warmup - 1])
+        if inicio_corte is None:
+            if pos.notna().sum() < 2:
+                return None
+            inicio = max(pos.first_valid_index(), idx[warmup - 1])
+        else:
+            if inicio_corte not in idx:
+                raise ValueError(f"`inicio_corte` ({inicio_corte}) não pertence ao índice do ativo {ticker}.")
+            inicio = inicio_corte
         pos = pos.where(pos.index >= inicio, 0.0).fillna(0.0)
 
         pos_ef = pos.shift(1).fillna(0.0)
