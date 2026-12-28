@@ -21,7 +21,6 @@ from financas.config import (
     ConfigWalkForward,
 )
 from financas.estatistica import bootstrap_sharpe
-from financas.taxas import compoe_rf_no_indice
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +32,9 @@ _MAPA_CRITERIO_METRICA: dict[str, str] = {
 }
 
 _TOL_EMPATE = 1e-12
+_MIN_BARRAS_UTEIS_IS = 20
+_PISO_WFE_SHARPE = 0.1
+_PISO_WFE_RETORNO = 0.01
 _NAO_INFORMADO: Any = object()
 
 
@@ -66,7 +68,7 @@ class ResultadoWalkForward:
     rf_oos: pd.Series
     metricas_oos: dict[str, float | int]
     metricas_bh_oos: dict[str, float | int]
-    wfe: dict[str, float]
+    wfe: dict[str, float | bool]
     estabilidade_parametros: dict[str, Any]
     significancia_oos: dict[str, float | int]
 
@@ -111,6 +113,11 @@ def gerar_janelas_walkforward(
     passo_eff = janela_teste if passo is None else passo
     if isinstance(passo_eff, bool) or not isinstance(passo_eff, int) or passo_eff < 1:
         raise ValueError("`passo` deve ser um inteiro >= 1.")
+    if passo_eff > janela_teste:
+        raise ValueError(
+            f"`passo` ({passo_eff}) não pode ser maior que `janela_teste` ({janela_teste}), "
+            "pois criaria lacunas temporais sem cobertura na curva OOS."
+        )
 
     n = len(indice)
     janelas: list[JanelaWalkForward] = []
@@ -168,6 +175,66 @@ def _grade_padrao_estrategia(estrategia: str) -> dict[str, list[Any]]:
 
 def _chave_canonica_parametros(params: dict[str, Any]) -> tuple[tuple[str, Any], ...]:
     return tuple((k, params[k]) for k in sorted(params))
+
+
+def _chave_ordenacao_valor(valor: Any) -> tuple[int, Any]:
+    """Chave de ordenação total segura para `None` e tipos heterogêneos na grade."""
+    if valor is None:
+        return (0, "")
+    if isinstance(valor, (int, float, np.number)) and not isinstance(valor, bool):
+        return (1, float(valor))
+    if isinstance(valor, str):
+        return (2, valor)
+    return (3, repr(valor))
+
+
+def _chave_ordenacao_canonica(
+    chave: tuple[tuple[str, Any], ...],
+) -> tuple[tuple[str, tuple[int, Any]], ...]:
+    return tuple((k, _chave_ordenacao_valor(v)) for k, v in chave)
+
+
+def _warmup_candidato(cfg_cand: ConfigBacktest, analista: AnalistaQuantitativo) -> int:
+    """Calcula o aquecimento mínimo (em barras) exigido por um candidato da grade."""
+    componentes: list[int] = []
+    if cfg_cand.estrategia in ("sma", "sma_rsi"):
+        sma_l = cfg_cand.sma_longa if cfg_cand.sma_longa is not None else analista.sma_longa
+        componentes.append(int(sma_l))
+    if cfg_cand.estrategia in ("rsi", "sma_rsi"):
+        componentes.append(int(analista.rsi_janela) + 1)
+    if cfg_cand.atr_mult is not None:
+        componentes.append(int(cfg_cand.atr_janela))
+    return max(componentes) if componentes else 1
+
+
+def _score_ranking_is(criterio: str, res_is: dict[str, Any]) -> float:
+    """Obtém o score de ranqueamento IS, atribuindo `+inf` a calmar/sortino com ganho sem risco negativo."""
+    m_is = res_is["m_est"]
+    chave_metrica = _MAPA_CRITERIO_METRICA[criterio]
+    score = float(m_is[chave_metrica])
+    if not math.isnan(score):
+        return score
+
+    if criterio == "calmar":
+        cagr = float(m_is["cagr"])
+        max_dd = float(m_is["max_dd"])
+        if math.isfinite(cagr) and cagr > 1e-12 and math.isfinite(max_dd) and max_dd >= -1e-12:
+            return math.inf
+    elif criterio == "sortino":
+        ret_is: pd.Series = res_is["estrategia"]
+        rf_is: pd.Series = res_is["rf"]
+        if not ret_is.empty:
+            excesso = ret_is - rf_is.reindex(ret_is.index).fillna(0.0)
+            media_excesso = float(excesso.mean())
+            desvio_neg = float(np.sqrt((excesso.clip(upper=0.0) ** 2).mean()))
+            if (
+                math.isfinite(media_excesso)
+                and media_excesso > 1e-12
+                and math.isfinite(desvio_neg)
+                and desvio_neg <= 1e-12
+            ):
+                return math.inf
+    return score
 
 
 def _expandir_e_validar_grade(
@@ -363,7 +430,10 @@ def _calcular_estabilidade_parametros(
 
     canonicos = [_chave_canonica_parametros(p) for p in parametros_validos]
     contagem = Counter(canonicos)
-    moda_tupla, freq_moda = min(contagem.items(), key=lambda kv: (-kv[1], kv[0]))
+    moda_tupla, freq_moda = min(
+        contagem.items(),
+        key=lambda kv: (-kv[1], _chave_ordenacao_canonica(kv[0])),
+    )
     trocas = sum(1 for a, b in zip(canonicos[:-1], canonicos[1:]) if a != b)
     taxa_troca = float(trocas / (n - 1)) if n >= 2 else 0.0
 
@@ -372,7 +442,10 @@ def _calcular_estabilidade_parametros(
     for chave in chaves:
         vals = [p[chave] for p in parametros_validos if chave in p]
         cont_val = Counter(vals)
-        moda_v, freq_v = min(cont_val.items(), key=lambda kv: (-kv[1], kv[0]))
+        moda_v, freq_v = min(
+            cont_val.items(),
+            key=lambda kv: (-kv[1], _chave_ordenacao_valor(kv[0])),
+        )
         eh_num = all(isinstance(v, (int, float, np.number)) and not isinstance(v, bool) for v in vals)
         if eh_num:
             arr = np.asarray(vals, dtype=float)
@@ -402,57 +475,94 @@ def _calcular_estabilidade_parametros(
 
 def _calcular_wfe(
     df_folds: pd.DataFrame,
-    metricas_oos: dict[str, float | int],
-) -> dict[str, float]:
-    """Calcula Walk-Forward Efficiency (WFE) anualizada de retorno e Sharpe (OOS vs. IS)."""
-    cagr_oos = float(metricas_oos["cagr"])
-    sharpe_oos = float(metricas_oos["sharpe"])
-
+    *,
+    retornos_oos: pd.Series,
+    rf_oos: pd.Series,
+    datas_elegiveis: pd.DatetimeIndex,
+    fator: int,
+) -> dict[str, float | bool]:
+    """Calcula Walk-Forward Efficiency (WFE) apenas sobre folds elegíveis, com piso no denominador."""
     validos = df_folds[df_folds["elegivel"]] if not df_folds.empty else pd.DataFrame()
-    if validos.empty:
+    ret_elig = retornos_oos.reindex(datas_elegiveis).dropna() if len(datas_elegiveis) > 0 else pd.Series(dtype=float)
+
+    if validos.empty or ret_elig.empty:
         return {
+            "retorno_medio_barra_is": np.nan,
+            "retorno_medio_barra_oos": np.nan,
             "retorno_anualizado_is": np.nan,
-            "retorno_anualizado_oos": cagr_oos,
+            "retorno_anualizado_oos": np.nan,
             "wfe_retorno": np.nan,
             "sharpe_is_medio": np.nan,
-            "sharpe_oos": sharpe_oos,
+            "sharpe_oos": np.nan,
             "wfe_sharpe": np.nan,
+            "wfe_indefinido": True,
         }
 
-    pesos = validos["n_barras_treino"].to_numpy(dtype=float)
+    pesos_is = (
+        validos["n_barras_is"].to_numpy(dtype=float)
+        if "n_barras_is" in validos.columns
+        else validos["n_barras_treino"].to_numpy(dtype=float)
+    )
 
-    cagr_is_vals = validos["cagr_is"].to_numpy(dtype=float)
-    mask_cagr = np.isfinite(cagr_is_vals)
-    if np.any(mask_cagr):
-        cagr_is_medio = float(np.average(cagr_is_vals[mask_cagr], weights=pesos[mask_cagr]))
+    ret_barra_is_vals = validos["retorno_medio_barra_is"].to_numpy(dtype=float)
+    mask_ret_is = np.isfinite(ret_barra_is_vals) & (pesos_is > 0.0)
+    if np.any(mask_ret_is):
+        ret_barra_is_medio = float(np.average(ret_barra_is_vals[mask_ret_is], weights=pesos_is[mask_ret_is]))
+        retorno_anualizado_is = float(ret_barra_is_medio * fator)
     else:
-        cagr_is_medio = np.nan
+        ret_barra_is_medio = np.nan
+        retorno_anualizado_is = np.nan
+
+    ret_barra_oos_medio = float(ret_elig.mean())
+    retorno_anualizado_oos = float(ret_barra_oos_medio * fator)
 
     sharpe_is_vals = validos["sharpe_is"].to_numpy(dtype=float)
-    mask_sharpe = np.isfinite(sharpe_is_vals)
-    if np.any(mask_sharpe):
-        sharpe_is_medio = float(np.average(sharpe_is_vals[mask_sharpe], weights=pesos[mask_sharpe]))
+    mask_sharpe_is = np.isfinite(sharpe_is_vals) & (pesos_is > 0.0)
+    if np.any(mask_sharpe_is):
+        sharpe_is_medio = float(np.average(sharpe_is_vals[mask_sharpe_is], weights=pesos_is[mask_sharpe_is]))
     else:
         sharpe_is_medio = np.nan
 
-    wfe_retorno = (
-        float(cagr_oos / cagr_is_medio)
-        if math.isfinite(cagr_oos) and math.isfinite(cagr_is_medio) and cagr_is_medio > 1e-12
-        else np.nan
-    )
-    wfe_sharpe = (
-        float(sharpe_oos / sharpe_is_medio)
-        if math.isfinite(sharpe_oos) and math.isfinite(sharpe_is_medio) and sharpe_is_medio > 1e-12
+    rf_elig = rf_oos.reindex(ret_elig.index).fillna(0.0)
+    excesso_oos = ret_elig - rf_elig
+    desvio_oos = float(excesso_oos.std()) if len(excesso_oos) >= 2 else np.nan
+    sharpe_oos_elig = (
+        float(excesso_oos.mean() / desvio_oos * np.sqrt(fator))
+        if math.isfinite(desvio_oos) and desvio_oos > 1e-12
         else np.nan
     )
 
+    wfe_retorno = (
+        float(ret_barra_oos_medio / ret_barra_is_medio)
+        if (
+            math.isfinite(ret_barra_oos_medio)
+            and math.isfinite(retorno_anualizado_is)
+            and retorno_anualizado_is >= _PISO_WFE_RETORNO
+            and ret_barra_is_medio > 1e-12
+        )
+        else np.nan
+    )
+    wfe_sharpe = (
+        float(sharpe_oos_elig / sharpe_is_medio)
+        if (
+            math.isfinite(sharpe_oos_elig)
+            and math.isfinite(sharpe_is_medio)
+            and sharpe_is_medio >= _PISO_WFE_SHARPE
+        )
+        else np.nan
+    )
+    wfe_indefinido = bool(not math.isfinite(wfe_retorno) or not math.isfinite(wfe_sharpe))
+
     return {
-        "retorno_anualizado_is": cagr_is_medio,
-        "retorno_anualizado_oos": cagr_oos,
+        "retorno_medio_barra_is": ret_barra_is_medio,
+        "retorno_medio_barra_oos": ret_barra_oos_medio,
+        "retorno_anualizado_is": retorno_anualizado_is,
+        "retorno_anualizado_oos": retorno_anualizado_oos,
         "wfe_retorno": wfe_retorno,
         "sharpe_is_medio": sharpe_is_medio,
-        "sharpe_oos": sharpe_oos,
+        "sharpe_oos": sharpe_oos_elig,
         "wfe_sharpe": wfe_sharpe,
+        "wfe_indefinido": wfe_indefinido,
     }
 
 
@@ -468,20 +578,29 @@ def _eh_melhor_candidato(
         return True
     score_melhor, sharpe_melhor, total_melhor, chave_melhor = melhor_atual
 
-    if abs(score_novo - score_melhor) > _TOL_EMPATE:
-        return score_novo > score_melhor
+    if score_novo != score_melhor:
+        if math.isinf(score_novo) or math.isinf(score_melhor):
+            return score_novo > score_melhor
+        if abs(score_novo - score_melhor) > _TOL_EMPATE:
+            return score_novo > score_melhor
 
     sh_n = sharpe_novo if math.isfinite(sharpe_novo) else -math.inf
     sh_m = sharpe_melhor if math.isfinite(sharpe_melhor) else -math.inf
-    if abs(sh_n - sh_m) > _TOL_EMPATE:
-        return sh_n > sh_m
+    if sh_n != sh_m:
+        if math.isinf(sh_n) or math.isinf(sh_m):
+            return sh_n > sh_m
+        if abs(sh_n - sh_m) > _TOL_EMPATE:
+            return sh_n > sh_m
 
     tot_n = total_novo if math.isfinite(total_novo) else -math.inf
     tot_m = total_melhor if math.isfinite(total_melhor) else -math.inf
-    if abs(tot_n - tot_m) > _TOL_EMPATE:
-        return tot_n > tot_m
+    if tot_n != tot_m:
+        if math.isinf(tot_n) or math.isinf(tot_m):
+            return tot_n > tot_m
+        if abs(tot_n - tot_m) > _TOL_EMPATE:
+            return tot_n > tot_m
 
-    return chave_nova < chave_melhor
+    return _chave_ordenacao_canonica(chave_nova) < _chave_ordenacao_canonica(chave_melhor)
 
 
 class ValidadorWalkForward:
@@ -538,6 +657,14 @@ class ValidadorWalkForward:
             self.config_walkforward,
             self.a,
         )
+        self._max_warmup = max(_warmup_candidato(cfg_cand, self.a) for _, cfg_cand in self._combinacoes)
+        if self.config_walkforward.janela_treino - self._max_warmup < _MIN_BARRAS_UTEIS_IS:
+            raise ValueError(
+                f"`janela_treino` ({self.config_walkforward.janela_treino}) insuficiente para o maior "
+                f"aquecimento da grade (`max_warmup`={self._max_warmup}): exige-se "
+                f"`janela_treino - max_warmup >= {_MIN_BARRAS_UTEIS_IS}` "
+                f"(mínimo {self._max_warmup + _MIN_BARRAS_UTEIS_IS} barras)."
+            )
         self.resultados: dict[str, ResultadoWalkForward] = {}
         self.carteira_oos: dict[str, Any] | None = None
         self.resumo = pd.DataFrame()
@@ -583,14 +710,18 @@ class ValidadorWalkForward:
         self,
         ticker: str,
         sub_treino: AnalistaQuantitativo,
-    ) -> tuple[dict[str, Any] | None, ConfigBacktest | None, dict[str, Any] | None, str | None]:
-        """Otimiza a grade estritamente sobre `sub_treino` (`[inicio_treino, fim_treino]`)."""
+    ) -> tuple[dict[str, Any] | None, ConfigBacktest | None, dict[str, Any] | None, float, str | None]:
+        """Otimiza a grade estritamente sobre a subjanela IS comum de `sub_treino`."""
         cfg_wf = self.config_walkforward
-        chave_metrica = _MAPA_CRITERIO_METRICA[cfg_wf.criterio_selecao]
+        idx_tr = sub_treino.dados_precos.index
+        if len(idx_tr) <= self._max_warmup:
+            return None, None, None, np.nan, "warmup_insuficiente"
+        inicio_is_comum = pd.Timestamp(idx_tr[self._max_warmup - 1])
 
         melhor_params: dict[str, Any] | None = None
         melhor_cfg: ConfigBacktest | None = None
         melhor_res: dict[str, Any] | None = None
+        melhor_score: float = np.nan
         melhor_chave_comp: tuple[float, float, float, tuple[tuple[str, Any], ...]] | None = None
 
         alguma_rodou = False
@@ -598,7 +729,7 @@ class ValidadorWalkForward:
 
         for params, cfg_cand in self._combinacoes:
             bt_is = Backtester.de_config(sub_treino, cfg_cand)
-            res_is = bt_is._rodar_ativo(ticker, min_barras=2)
+            res_is = bt_is._rodar_ativo(ticker, min_barras=2, inicio_corte=inicio_is_comum)
             if res_is is None:
                 continue
             alguma_rodou = True
@@ -609,8 +740,8 @@ class ValidadorWalkForward:
             alguma_atingiu_min_trades = True
 
             m_is = res_is["m_est"]
-            score_is = float(m_is[chave_metrica])
-            if not math.isfinite(score_is):
+            score_is = _score_ranking_is(cfg_wf.criterio_selecao, res_is)
+            if math.isnan(score_is) or score_is == -math.inf:
                 continue
 
             sharpe_is = float(m_is["sharpe"])
@@ -621,6 +752,7 @@ class ValidadorWalkForward:
                 melhor_params = dict(params)
                 melhor_cfg = cfg_cand
                 melhor_res = res_is
+                melhor_score = score_is
                 melhor_chave_comp = (score_is, sharpe_is, total_is, chave_can)
 
         if melhor_params is None:
@@ -630,57 +762,38 @@ class ValidadorWalkForward:
                 motivo = "min_trades_treino"
             else:
                 motivo = "score_nao_finito"
-            return None, None, None, motivo
+            return None, None, None, np.nan, motivo
 
-        return melhor_params, melhor_cfg, melhor_res, None
+        return melhor_params, melhor_cfg, melhor_res, melhor_score, None
 
-    def _avaliar_fallback_caixa(
-        self,
-        ticker: str,
+    @staticmethod
+    def _atr_prev_causal(
         sub_ctx: AnalistaQuantitativo,
-        idx_teste: pd.DatetimeIndex,
-    ) -> dict[str, Any]:
-        """Avalia o fold OOS 100% em caixa (rendendo RF se `caixa_rende_rf=True`)."""
-        if self.config_backtest.caixa_rende_rf and not sub_ctx.taxas_livres.empty and ticker in sub_ctx.taxas_livres:
-            rf_ctx = compoe_rf_no_indice(sub_ctx.taxas_livres[ticker], sub_ctx.dados_precos.index)
-            rf_teste = rf_ctx.reindex(idx_teste).fillna(0.0)
+        ticker: str,
+        atr_janela: int,
+    ) -> pd.Series:
+        """Calcula ATR deslocado de 1 barra (causal) na moeda nativa sobre `sub_ctx`."""
+        idx_ctx = sub_ctx.precos_nativos.index
+        nativo = sub_ctx.precos_nativos[ticker]
+        if not sub_ctx.abertura_nativa.empty and ticker in sub_ctx.abertura_nativa.columns:
+            ab_nat = sub_ctx.abertura_nativa[ticker].reindex(idx_ctx)
+            ab_nat = ab_nat.where(ab_nat > 0).fillna(nativo.shift(1)).fillna(nativo)
         else:
-            rf_teste = pd.Series(0.0, index=idx_teste, dtype=float)
-
-        ret_est = rf_teste.copy()
-        base_ctx = sub_ctx.dados_precos[ticker]
-        r_bruto = base_ctx.pct_change().reindex(idx_teste).fillna(0.0)
-        if not sub_ctx.dados_abertura.empty and ticker in sub_ctx.dados_abertura.columns:
-            ab = sub_ctx.dados_abertura[ticker].reindex(base_ctx.index)
-            ab = ab.where(ab > 0).fillna(base_ctx.shift(1)).fillna(base_ctx)
-            intra = (base_ctx / ab - 1.0).reindex(idx_teste).fillna(0.0)
+            ab_nat = nativo.copy()
+        if not sub_ctx.maxima_nativa.empty and ticker in sub_ctx.maxima_nativa.columns:
+            max_nat = sub_ctx.maxima_nativa[ticker].reindex(idx_ctx)
+            max_nat = max_nat.where(max_nat > 0).fillna(np.maximum(nativo, ab_nat))
         else:
-            intra = r_bruto.copy()
-
-        trocas = pd.Series(0.0, index=idx_teste, dtype=float)
-        m_est = _calcular_metricas_serie(ret_est, rf_teste, self.a.fator)
-        return {
-            "estrategia": ret_est,
-            "rf": rf_teste,
-            "r_bruto": r_bruto,
-            "intra": intra,
-            "trocas": trocas,
-            "m_est": {
-                "total": m_est["retorno_total"],
-                "cagr": m_est["cagr"],
-                "vol": m_est["vol"],
-                "sharpe": m_est["sharpe"],
-                "sortino": m_est["sortino"],
-                "max_dd": m_est["max_dd"],
-                "max_dd_duracao": m_est["max_dd_duracao"],
-                "calmar": m_est["calmar"],
-            },
-            "trades": 0,
-            "turnover_anual": 0.0,
-        }
+            max_nat = np.maximum(nativo, ab_nat)
+        if not sub_ctx.minima_nativa.empty and ticker in sub_ctx.minima_nativa.columns:
+            min_nat = sub_ctx.minima_nativa[ticker].reindex(idx_ctx)
+            min_nat = min_nat.where(min_nat > 0).fillna(np.minimum(nativo, ab_nat))
+        else:
+            min_nat = np.minimum(nativo, ab_nat)
+        return sub_ctx.calcular_atr(max_nat, min_nat, nativo, janela=atr_janela).shift(1)
 
     def executar_ativo(self, ticker: str) -> ResultadoWalkForward:
-        """Executa validação walk-forward completa para um único ativo."""
+        """Executa validação walk-forward completa para um único ativo em passagem OOS contínua."""
         cfg_wf = self.config_walkforward
         cfg_bt = self.config_backtest
         idx = self._indice_valido_ativo(ticker)
@@ -693,27 +806,36 @@ class ValidadorWalkForward:
                 f"{cfg_wf.janela_treino + cfg_wf.janela_teste})."
             )
 
-        chave_metrica = _MAPA_CRITERIO_METRICA[cfg_wf.criterio_selecao]
-        linhas_folds: list[dict[str, Any]] = []
-        rets_oos_folds: list[pd.Series] = []
-        rfs_oos_folds: list[pd.Series] = []
-        trocas_oos_folds: list[pd.Series] = []
-        r_bruto_folds: list[pd.Series] = []
-        intra_folds: list[pd.Series] = []
+        assert cfg_wf.passo is not None
+        if cfg_wf.passo < cfg_wf.janela_teste and len(janelas) > 1:
+            logger.warning(
+                "%s: `passo` (%d) < `janela_teste` (%d): janelas de teste se sobrepõem; "
+                "a curva OOS encadeada mantém o fold causal mais recente em cada data.",
+                ticker,
+                cfg_wf.passo,
+                cfg_wf.janela_teste,
+            )
+
+        idx_oos_total = idx[janelas[0].pos_inicio_teste : janelas[-1].pos_fim_teste]
+        pos_ef_oos = pd.Series(0.0, index=idx_oos_total, dtype=float)
+        elegivel_por_barra = pd.Series(False, index=idx_oos_total, dtype=bool)
+        stop_loss_oos = pd.Series(np.nan, index=idx_oos_total, dtype=float)
+        trailing_stop_oos = pd.Series(np.nan, index=idx_oos_total, dtype=float)
+        atr_mult_oos = pd.Series(np.nan, index=idx_oos_total, dtype=float)
+        atr_prev_oos = pd.Series(np.nan, index=idx_oos_total, dtype=float)
+
+        meta_folds: list[dict[str, Any]] = []
         params_validos: list[dict[str, Any]] = []
-        trades_oos_total = 0
 
         for j in janelas:
             idx_treino = idx[j.pos_inicio_treino : j.pos_fim_treino]
             idx_teste = idx[j.pos_inicio_teste : j.pos_fim_teste]
-            idx_ctx = idx[j.pos_inicio_treino : j.pos_fim_teste]
+            # Contexto causal completo desde a barra 0 até fim_teste (preserva EWM/estado no rolling)
+            idx_ctx = idx[: j.pos_fim_teste]
 
             # Isolamento estrito: o treino nunca recebe nenhuma barra >= inicio_teste
             sub_treino = _fatiar_analista_ativo(self.a, ticker, idx_treino)
-            melhor_params, melhor_cfg, res_is, motivo = self._otimizar_fold(ticker, sub_treino)
-
-            # Contexto causal para OOS: warmup de treino + teste, nunca barras > fim_teste
-            sub_ctx = _fatiar_analista_ativo(self.a, ticker, idx_ctx)
+            melhor_params, melhor_cfg, res_is, score_is, motivo = self._otimizar_fold(ticker, sub_treino)
 
             if melhor_params is None or melhor_cfg is None or res_is is None:
                 logger.warning(
@@ -727,9 +849,14 @@ class ValidadorWalkForward:
                     j.inicio_teste.date(),
                     j.fim_teste.date(),
                 )
-                res_oos = self._avaliar_fallback_caixa(ticker, sub_ctx, idx_teste)
+                pos_ef_oos.loc[idx_teste] = 0.0
+                elegivel_por_barra.loc[idx_teste] = False
+                stop_loss_oos.loc[idx_teste] = np.nan
+                trailing_stop_oos.loc[idx_teste] = np.nan
+                atr_mult_oos.loc[idx_teste] = np.nan
+                atr_prev_oos.loc[idx_teste] = np.nan
+
                 elegivel = False
-                score_is = np.nan
                 m_is_dict = {
                     "total": np.nan,
                     "cagr": np.nan,
@@ -738,50 +865,121 @@ class ValidadorWalkForward:
                     "calmar": np.nan,
                     "max_dd": np.nan,
                 }
+                ret_barra_is = np.nan
+                n_barras_is = 0
                 trades_is = 0
             else:
-                bt_oos = Backtester.de_config(sub_ctx, melhor_cfg)
-                res_oos_raw = bt_oos._rodar_ativo(ticker, min_barras=1, inicio_corte=j.fim_treino)
-                if res_oos_raw is None:
-                    res_oos = self._avaliar_fallback_caixa(ticker, sub_ctx, idx_teste)
-                    elegivel = False
-                    motivo = "falha_oos"
-                    melhor_params = None
-                    score_is = np.nan
-                    m_is_dict = {
-                        "total": np.nan,
-                        "cagr": np.nan,
-                        "sharpe": np.nan,
-                        "sortino": np.nan,
-                        "calmar": np.nan,
-                        "max_dd": np.nan,
-                    }
-                    trades_is = 0
-                else:
-                    res_oos = res_oos_raw
-                    elegivel = True
-                    m_is_dict = res_is["m_est"]
-                    score_is = float(m_is_dict[chave_metrica])
-                    trades_is = int(res_is["trades"])
-                    params_validos.append(dict(melhor_params))
+                sub_ctx = _fatiar_analista_ativo(self.a, ticker, idx_ctx)
+                bt_fold = Backtester.de_config(sub_ctx, melhor_cfg)
+                nativo_ctx = sub_ctx.precos_nativos[ticker]
+                pos_fold = bt_fold._posicao(nativo_ctx)
+                pos_ef_fold = pos_fold.shift(1).fillna(0.0)
+                pos_ef_oos.loc[idx_teste] = pos_ef_fold.reindex(idx_teste).fillna(0.0)
+                elegivel_por_barra.loc[idx_teste] = True
 
-            m_oos = res_oos["m_est"]
-            sharpe_is = float(m_is_dict["sharpe"])
-            sharpe_oos = float(m_oos["sharpe"])
-            razao_sharpe = (
-                float(sharpe_oos / sharpe_is)
-                if math.isfinite(sharpe_oos) and math.isfinite(sharpe_is) and sharpe_is > 1e-12
-                else np.nan
+                stop_loss_oos.loc[idx_teste] = (
+                    np.nan if melhor_cfg.stop_loss is None else float(melhor_cfg.stop_loss)
+                )
+                trailing_stop_oos.loc[idx_teste] = (
+                    np.nan if melhor_cfg.trailing_stop is None else float(melhor_cfg.trailing_stop)
+                )
+                atr_mult_oos.loc[idx_teste] = (
+                    np.nan if melhor_cfg.atr_mult is None else float(melhor_cfg.atr_mult)
+                )
+                if melhor_cfg.atr_mult is not None:
+                    atr_prev_fold = self._atr_prev_causal(sub_ctx, ticker, melhor_cfg.atr_janela)
+                    atr_prev_oos.loc[idx_teste] = atr_prev_fold.reindex(idx_teste)
+                else:
+                    atr_prev_oos.loc[idx_teste] = np.nan
+
+                elegivel = True
+                m_is_dict = res_is["m_est"]
+                ret_is_s: pd.Series = res_is["estrategia"]
+                ret_barra_is = float(ret_is_s.mean()) if not ret_is_s.empty else np.nan
+                n_barras_is = len(ret_is_s)
+                trades_is = int(res_is["trades"])
+                params_validos.append(dict(melhor_params))
+
+            meta_folds.append(
+                {
+                    "janela": j,
+                    "idx_treino": idx_treino,
+                    "idx_teste": idx_teste,
+                    "elegivel": elegivel,
+                    "motivo": motivo,
+                    "parametros": melhor_params,
+                    "score_is": score_is,
+                    "m_is": m_is_dict,
+                    "ret_barra_is": ret_barra_is,
+                    "n_barras_is": n_barras_is,
+                    "trades_is": trades_is,
+                }
             )
 
-            trades_oos = int(res_oos["trades"])
-            trades_oos_total += trades_oos
+        # Passagem única contínua no motor sobre a série OOS encadeada (preserva posição, gaps, equity e IR)
+        idx_full_oos = idx[: janelas[-1].pos_fim_teste]
+        sub_full = _fatiar_analista_ativo(self.a, ticker, idx_full_oos)
+        bt_continuo = Backtester.de_config(sub_full, cfg_bt)
+        usa_stops_por_barra = bool(
+            stop_loss_oos.notna().any()
+            or trailing_stop_oos.notna().any()
+            or atr_mult_oos.notna().any()
+        )
+        res_oos_continuo = bt_continuo._rodar_ativo(
+            ticker,
+            min_barras=1,
+            inicio_corte=janelas[0].fim_treino,
+            pos_ef_override=pos_ef_oos,
+            stop_loss_serie=stop_loss_oos if usa_stops_por_barra else None,
+            trailing_stop_serie=trailing_stop_oos if usa_stops_por_barra else None,
+            atr_mult_serie=atr_mult_oos if usa_stops_por_barra else None,
+            atr_prev_serie=atr_prev_oos if atr_mult_oos.notna().any() else None,
+        )
+        if res_oos_continuo is None:
+            raise ValueError(f"{ticker}: falha ao simular série OOS contínua.")
 
-            rets_oos_folds.append(res_oos["estrategia"])
-            rfs_oos_folds.append(res_oos["rf"])
-            trocas_oos_folds.append(res_oos["trocas"])
-            r_bruto_folds.append(res_oos["r_bruto"])
-            intra_folds.append(res_oos["intra"])
+        retornos_oos = res_oos_continuo["estrategia"]
+        rf_oos = res_oos_continuo["rf"]
+        trocas_oos = res_oos_continuo["trocas"]
+        entradas_barra_oos = res_oos_continuo["entradas_barra"]
+        r_bruto_oos = res_oos_continuo["r_bruto"]
+        intra_oos = res_oos_continuo["intra"]
+
+        curva_patrimonio_oos = (1.0 + retornos_oos).cumprod()
+
+        retornos_bh_oos = r_bruto_oos.copy()
+        if not retornos_bh_oos.empty:
+            tem_abertura_ticker = (
+                cfg_bt.execucao == "abertura"
+                and not self.a.dados_abertura.empty
+                and ticker in self.a.dados_abertura.columns
+            )
+            if tem_abertura_ticker:
+                retornos_bh_oos.iloc[0] = (1.0 - cfg_bt.custo) * (1.0 + float(intra_oos.iloc[0])) - 1.0
+            else:
+                retornos_bh_oos.iloc[0] = (1.0 - cfg_bt.custo) * (1.0 + float(retornos_bh_oos.iloc[0])) - 1.0
+        curva_bh_oos = (1.0 + retornos_bh_oos).cumprod()
+
+        linhas_folds: list[dict[str, Any]] = []
+        for meta in meta_folds:
+            j = meta["janela"]
+            idx_treino = meta["idx_treino"]
+            idx_teste = meta["idx_teste"]
+            m_is_dict = meta["m_is"]
+
+            ret_fold = retornos_oos.reindex(idx_teste)
+            rf_fold = rf_oos.reindex(idx_teste)
+            trocas_fold = trocas_oos.reindex(idx_teste).fillna(0.0)
+            entradas_fold = int(entradas_barra_oos.reindex(idx_teste).fillna(0).sum())
+            m_oos_fold = _calcular_metricas_serie(ret_fold, rf_fold, self.a.fator)
+
+            sharpe_is = float(m_is_dict["sharpe"])
+            sharpe_oos_fold = float(m_oos_fold["sharpe"])
+            razao_sharpe = (
+                float(sharpe_oos_fold / sharpe_is)
+                if math.isfinite(sharpe_oos_fold) and math.isfinite(sharpe_is) and sharpe_is >= _PISO_WFE_SHARPE
+                else np.nan
+            )
 
             linhas_folds.append(
                 {
@@ -791,61 +989,35 @@ class ValidadorWalkForward:
                     "inicio_teste": j.inicio_teste,
                     "fim_teste": j.fim_teste,
                     "n_barras_treino": len(idx_treino),
+                    "n_barras_is": int(meta["n_barras_is"]),
                     "n_barras_teste": len(idx_teste),
-                    "elegivel": elegivel,
-                    "motivo_fallback": motivo,
-                    "parametros": melhor_params,
-                    "score_is": score_is,
+                    "elegivel": bool(meta["elegivel"]),
+                    "motivo_fallback": meta["motivo"],
+                    "parametros": meta["parametros"],
+                    "score_is": float(meta["score_is"]),
                     "retorno_is": float(m_is_dict["total"]),
+                    "retorno_medio_barra_is": float(meta["ret_barra_is"]),
                     "cagr_is": float(m_is_dict["cagr"]),
                     "sharpe_is": sharpe_is,
                     "sortino_is": float(m_is_dict["sortino"]),
                     "calmar_is": float(m_is_dict["calmar"]),
                     "max_dd_is": float(m_is_dict["max_dd"]),
-                    "trades_is": trades_is,
-                    "retorno_oos": float(m_oos["total"]),
-                    "cagr_oos": float(m_oos["cagr"]),
-                    "sharpe_oos": sharpe_oos,
-                    "sortino_oos": float(m_oos["sortino"]),
-                    "calmar_oos": float(m_oos["calmar"]),
-                    "max_dd_oos": float(m_oos["max_dd"]),
-                    "turnover_anual_oos": float(res_oos["turnover_anual"]),
-                    "trades_oos": trades_oos,
+                    "trades_is": int(meta["trades_is"]),
+                    "retorno_oos": float(m_oos_fold["retorno_total"]),
+                    "retorno_medio_barra_oos": float(ret_fold.mean()) if not ret_fold.empty else np.nan,
+                    "cagr_oos": float(m_oos_fold["cagr"]),
+                    "sharpe_oos": sharpe_oos_fold,
+                    "sortino_oos": float(m_oos_fold["sortino"]),
+                    "calmar_oos": float(m_oos_fold["calmar"]),
+                    "max_dd_oos": float(m_oos_fold["max_dd"]),
+                    "turnover_anual_oos": float(trocas_fold.mean() * self.a.fator) if not trocas_fold.empty else 0.0,
+                    "trades_oos": entradas_fold,
                     "razao_sharpe_oos_is": razao_sharpe,
                 }
             )
 
-        assert cfg_wf.passo is not None
-        if cfg_wf.passo < cfg_wf.janela_teste and len(janelas) > 1:
-            logger.warning(
-                "%s: `passo` (%d) < `janela_teste` (%d): janelas de teste se sobrepõem; "
-                "a curva OOS encadeada mantém o fold causal mais recente em cada data.",
-                ticker,
-                cfg_wf.passo,
-                cfg_wf.janela_teste,
-            )
-
-        def _encadear(series_lista: list[pd.Series]) -> pd.Series:
-            conc = pd.concat(series_lista)
-            if conc.index.has_duplicates:
-                conc = conc.loc[~conc.index.duplicated(keep="last")]
-            return conc.sort_index()
-
-        retornos_oos = _encadear(rets_oos_folds)
-        rf_oos = _encadear(rfs_oos_folds)
-        trocas_oos = _encadear(trocas_oos_folds)
-        r_bruto_oos = _encadear(r_bruto_folds)
-        intra_oos = _encadear(intra_folds)
-
-        curva_patrimonio_oos = (1.0 + retornos_oos).cumprod()
-
-        retornos_bh_oos = r_bruto_oos.copy()
-        if not retornos_bh_oos.empty:
-            if cfg_bt.execucao == "abertura" and not self.a.dados_abertura.empty:
-                retornos_bh_oos.iloc[0] = (1.0 - cfg_bt.custo) * (1.0 + float(intra_oos.iloc[0])) - 1.0
-            else:
-                retornos_bh_oos.iloc[0] = (1.0 - cfg_bt.custo) * (1.0 + float(retornos_bh_oos.iloc[0])) - 1.0
-        curva_bh_oos = (1.0 + retornos_bh_oos).cumprod()
+        # B2: trades_oos_total contado pós-deduplicação a partir de trocas_oos contínua
+        trades_oos_total = int(math.ceil(float(trocas_oos.sum()) / 2.0)) if not trocas_oos.empty else 0
 
         df_folds = pd.DataFrame(linhas_folds)
         metricas_oos = _calcular_metricas_serie(retornos_oos, rf_oos, self.a.fator)
@@ -853,7 +1025,9 @@ class ValidadorWalkForward:
         n_validos = int(df_folds["elegivel"].sum())
         metricas_oos.update(
             {
-                "trades_total": int(trades_oos_total),
+                "trades_total": trades_oos_total,
+                "stops_total": int(res_oos_continuo["stops"]),
+                "ir_pago": float(res_oos_continuo["ir_pago"]),
                 "turnover_anual": float(trocas_oos.mean() * self.a.fator) if not trocas_oos.empty else 0.0,
                 "folds_total": n_total,
                 "folds_validos": n_validos,
@@ -862,7 +1036,14 @@ class ValidadorWalkForward:
             }
         )
         metricas_bh_oos = _calcular_metricas_serie(retornos_bh_oos, rf_oos, self.a.fator)
-        wfe = _calcular_wfe(df_folds, metricas_oos)
+        datas_elegiveis = idx_oos_total[elegivel_por_barra.to_numpy(dtype=bool)]
+        wfe = _calcular_wfe(
+            df_folds,
+            retornos_oos=retornos_oos,
+            rf_oos=rf_oos,
+            datas_elegiveis=datas_elegiveis,
+            fator=self.a.fator,
+        )
         estabilidade = _calcular_estabilidade_parametros(params_validos)
         significancia = bootstrap_sharpe(
             retornos_oos,
@@ -891,7 +1072,16 @@ class ValidadorWalkForward:
         )
 
     def executar(self) -> pd.DataFrame:
-        """Executa validação walk-forward para todos os ativos (e carteira 1/N quando >= 2 ativos)."""
+        """Executa validação walk-forward para todos os ativos (e carteira 1/N quando >= 2 ativos).
+
+        Observações
+        -----------
+        A carteira OOS (`CARTEIRA (peso igual)`) combina as curvas individuais com alocação inicial
+        igual (`1/N`) **sem rebalanceamento periódico** (pesos evoluem com o desempenho de cada ativo),
+        truncada à interseção temporal `[inicio_comum, fim_comum]` coberta por todos os ativos.
+        Quando `moeda_efetiva == "local"` e os ativos possuem mais de uma moeda nativa sem conversão
+        cambial, a agregação da carteira é bloqueada com `ValueError`.
+        """
         self.resultados = {}
         self.carteira_oos = None
         erros: list[str] = []
@@ -944,18 +1134,41 @@ class ValidadorWalkForward:
             }
 
         if len(self.resultados) >= 2:
+            moedas_resultados = {self.a.moeda_nativa(t) for t in self.resultados}
+            if self.a.moeda_efetiva == "local" and len(moedas_resultados) > 1:
+                raise ValueError(
+                    "Não é possível agregar carteira OOS com moedas mistas sem conversão cambial "
+                    f"(`moeda_efetiva='local'`, moedas encontradas: {sorted(moedas_resultados)}). "
+                    "Use `moeda_base='USD'`, `'BRL'` ou `'auto'` para converter os ativos à mesma moeda."
+                )
+
             inicio_comum = max(r.retornos_oos.index[0] for r in self.resultados.values())
+            fim_comum = min(r.retornos_oos.index[-1] for r in self.resultados.values())
             eq_est_cols: dict[str, pd.Series] = {}
             eq_bh_cols: dict[str, pd.Series] = {}
-            for ticker, r in self.resultados.items():
-                s_est = r.retornos_oos.loc[r.retornos_oos.index >= inicio_comum]
-                s_bh = r.retornos_bh_oos.loc[r.retornos_bh_oos.index >= inicio_comum]
-                if not s_est.empty:
-                    eq_est_cols[ticker] = (1.0 + s_est).cumprod()
-                if not s_bh.empty:
-                    eq_bh_cols[ticker] = (1.0 + s_bh).cumprod()
+            if inicio_comum <= fim_comum:
+                for ticker, r in self.resultados.items():
+                    s_est = r.retornos_oos.loc[
+                        (r.retornos_oos.index >= inicio_comum) & (r.retornos_oos.index <= fim_comum)
+                    ]
+                    s_bh = r.retornos_bh_oos.loc[
+                        (r.retornos_bh_oos.index >= inicio_comum) & (r.retornos_bh_oos.index <= fim_comum)
+                    ]
+                    if not s_est.empty:
+                        eq_est_cols[ticker] = (1.0 + s_est).cumprod()
+                    if not s_bh.empty:
+                        eq_bh_cols[ticker] = (1.0 + s_bh).cumprod()
+            else:
+                logger.warning(
+                    "Carteira OOS não agregada: não há interseção temporal comum entre os ativos "
+                    "(inicio_comum=%s > fim_comum=%s).",
+                    inicio_comum.date(),
+                    fim_comum.date(),
+                )
 
             if len(eq_est_cols) == len(self.resultados):
+                # Peso inicial igual 1/N sem rebalanceamento periódico (drift weights),
+                # truncado à interseção [inicio_comum, fim_comum]
                 eq_est_df = pd.concat(eq_est_cols, axis=1, sort=True).ffill().fillna(1.0)
                 idx_comum = eq_est_df.index
                 curva_cart = eq_est_df.mean(axis=1)
@@ -967,7 +1180,14 @@ class ValidadorWalkForward:
                 ret_bh_cart = curva_bh_cart.pct_change().fillna(0.0)
                 ret_bh_cart.iloc[0] = float(curva_bh_cart.iloc[0] - 1.0)
 
-                rf_df = pd.concat({t: r.rf_oos for t, r in self.resultados.items()}, axis=1, sort=True)
+                rf_df = pd.concat(
+                    {
+                        t: r.rf_oos.loc[(r.rf_oos.index >= inicio_comum) & (r.rf_oos.index <= fim_comum)]
+                        for t, r in self.resultados.items()
+                    },
+                    axis=1,
+                    sort=True,
+                )
                 rf_cart = rf_df.reindex(idx_comum).fillna(0.0).mean(axis=1)
 
                 m_cart = _calcular_metricas_serie(ret_cart, rf_cart, self.a.fator)

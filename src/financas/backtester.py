@@ -473,6 +473,12 @@ class Backtester:
         ticker: str,
         min_barras: int = 20,
         inicio_corte: pd.Timestamp | None = None,
+        *,
+        pos_ef_override: pd.Series | None = None,
+        stop_loss_serie: pd.Series | None = None,
+        trailing_stop_serie: pd.Series | None = None,
+        atr_mult_serie: pd.Series | None = None,
+        atr_prev_serie: pd.Series | None = None,
     ) -> dict | None:
         """Motor bar-a-bar com stops na moeda nativa (sem look-ahead), slippage por liquidez e IR."""
         a = self.a
@@ -491,21 +497,35 @@ class Backtester:
 
         rf = self._rf_ativo(ticker, idx)
 
-        pos = self._posicao(nativo)
-        if inicio_corte is None:
-            if pos.notna().sum() < 2:
-                return None
-            inicio = max(pos.first_valid_index(), idx[warmup - 1])
-        else:
-            if inicio_corte not in idx:
-                raise ValueError(f"`inicio_corte` ({inicio_corte}) não pertence ao índice do ativo {ticker}.")
+        if pos_ef_override is not None:
+            if inicio_corte is None or inicio_corte not in idx:
+                raise ValueError(
+                    f"`inicio_corte` ({inicio_corte}) deve pertencer ao índice do ativo {ticker} "
+                    "quando `pos_ef_override` é informado."
+                )
             inicio = inicio_corte
-        pos = pos.where(pos.index >= inicio, 0.0).fillna(0.0)
-        pos_ef = pos.shift(1).fillna(0.0)
+            pos_ef = pd.Series(0.0, index=idx, dtype=float)
+            alinhado = pos_ef_override.reindex(idx)
+            pos_ef = pos_ef.where(alinhado.isna(), alinhado.astype(float))
+            pos_ef.loc[idx <= inicio] = 0.0
+            pos = pos_ef.shift(-1).fillna(pos_ef.iloc[-1])
+        else:
+            pos = self._posicao(nativo)
+            if inicio_corte is None:
+                if pos.notna().sum() < 2:
+                    return None
+                inicio = max(pos.first_valid_index(), idx[warmup - 1])
+            else:
+                if inicio_corte not in idx:
+                    raise ValueError(f"`inicio_corte` ({inicio_corte}) não pertence ao índice do ativo {ticker}.")
+                inicio = inicio_corte
+            pos = pos.where(pos.index >= inicio, 0.0).fillna(0.0)
+            pos_ef = pos.shift(1).fillna(0.0)
 
         r = base.pct_change()
         has_ab_base = not a.dados_abertura.empty and ticker in a.dados_abertura.columns
         has_ab_nat = not a.abertura_nativa.empty and ticker in a.abertura_nativa.columns
+        usa_abertura = self.execucao == "abertura" and has_ab_base
 
         if has_ab_base:
             ab_base_raw = a.dados_abertura[ticker].reindex(idx)
@@ -541,16 +561,22 @@ class Backtester:
             vol = pd.Series(0.0, index=idx)
         vol_causal = vol.where(vol > 0.0).ffill(limit=5).shift(1)
 
-        if self.atr_mult is not None:
+        if atr_prev_serie is not None:
+            atr_prev_s = atr_prev_serie.reindex(idx).astype(float)
+        elif self.atr_mult is not None:
             atr_prev_s = a.calcular_atr(max_nat, min_nat, nativo, janela=self.atr_janela).shift(1)
         else:
             atr_prev_s = pd.Series(np.nan, index=idx)
+
+        sl_s = stop_loss_serie.reindex(idx).astype(float) if stop_loss_serie is not None else None
+        ts_s = trailing_stop_serie.reindex(idx).astype(float) if trailing_stop_serie is not None else None
+        am_s = atr_mult_serie.reindex(idx).astype(float) if atr_mult_serie is not None else None
 
         fx_close = (base / nativo.replace(0, np.nan)).replace([np.inf, -np.inf], np.nan)
         fx_prev = fx_close.shift(1)
         fx_open = (ab_base_raw / ab_nat_raw.replace(0, np.nan)).replace([np.inf, -np.inf], np.nan)
         fx_causal = fx_open.fillna(fx_prev).fillna(1.0)
-        intra = (base / ab_base - 1.0) if self.execucao == "abertura" else r.copy()
+        intra = (base / ab_base - 1.0) if usa_abertura else r.copy()
 
         janela = idx > inicio
         idx_j = idx[janela]
@@ -575,6 +601,7 @@ class Backtester:
         ret_est_vals = np.zeros(len(idx_j), dtype=float)
         investido_vals = np.zeros(len(idx_j), dtype=float)
         trocas_vals = np.zeros(len(idx_j), dtype=float)
+        entradas_vals = np.zeros(len(idx_j), dtype=int)
         ret_trades: list[float] = []
         compras_dict: dict[pd.Timestamp, float] = {}
         vendas_dict: dict[pd.Timestamp, float] = {}
@@ -671,7 +698,7 @@ class Backtester:
 
             saiu_por_sinal = False
             if em_posicao and sig == 0.0:
-                if self.execucao == "abertura":
+                if usa_abertura:
                     equity = _fechar_posicao(ab_b, ab_n, vol_k, dt)
                 else:
                     equity = _fechar_posicao(b_prev, n_prev, vol_k, dt_prev)
@@ -688,7 +715,7 @@ class Backtester:
                 investido_vals[j] = 0.0
             else:
                 if not em_posicao and sig == 1.0 and not cooldown:
-                    if self.execucao == "abertura":
+                    if usa_abertura:
                         taxa_in = _calcular_taxa(equity, ab_b, vol_k)
                         custo_aquisicao = equity
                         shares = (equity * (1.0 - taxa_in)) / ab_b
@@ -704,19 +731,35 @@ class Backtester:
                         compras_dict[dt_prev] = n_prev
                     em_posicao = True
                     entradas += 1
+                    entradas_vals[j] += 1
                     trocas_vals[j] += 1.0
 
                 if not em_posicao:
                     equity *= 1.0 + rf_t
                     investido_vals[j] = 0.0
                 else:
+                    sl_k = (
+                        (None if np.isnan(sl_s.iloc[k]) else float(sl_s.iloc[k]))
+                        if sl_s is not None
+                        else self.stop_loss
+                    )
+                    ts_k = (
+                        (None if np.isnan(ts_s.iloc[k]) else float(ts_s.iloc[k]))
+                        if ts_s is not None
+                        else self.trailing_stop
+                    )
+                    am_k = (
+                        (None if np.isnan(am_s.iloc[k]) else float(am_s.iloc[k]))
+                        if am_s is not None
+                        else self.atr_mult
+                    )
                     gatilhos: list[float] = []
-                    if self.stop_loss is not None:
-                        gatilhos.append(preco_entrada_nat * (1.0 - self.stop_loss))
-                    if self.trailing_stop is not None:
-                        gatilhos.append(pico_trade * (1.0 - self.trailing_stop))
-                    if self.atr_mult is not None and not np.isnan(atr_prev) and atr_prev > 0.0:
-                        gatilhos.append(pico_trade - self.atr_mult * atr_prev)
+                    if sl_k is not None:
+                        gatilhos.append(preco_entrada_nat * (1.0 - sl_k))
+                    if ts_k is not None:
+                        gatilhos.append(pico_trade * (1.0 - ts_k))
+                    if am_k is not None and not np.isnan(atr_prev) and atr_prev > 0.0:
+                        gatilhos.append(pico_trade - am_k * atr_prev)
                     gatilho = max(gatilhos) if gatilhos else -np.inf
 
                     if ab_n <= gatilho:
@@ -748,7 +791,7 @@ class Backtester:
             prox_mes = (idx[k + 1].year, idx[k + 1].month) if not eh_ultima_barra else None
             if eh_ultima_barra:
                 _liquidar_todos_meses()
-            elif prox_mes != mes_dt and (self.execucao == "abertura" or not em_posicao):
+            elif prox_mes != mes_dt and (usa_abertura or not em_posicao):
                 _liquidar_mes(mes_dt)
 
             ret_est_vals[j] = equity / eq_prev - 1.0 if eq_prev > 0.0 else 0.0
@@ -760,7 +803,7 @@ class Backtester:
         ret_bh = r[janela].copy()
         r_j = r[janela]
         intra_j = intra[janela]
-        if self.execucao == "abertura":
+        if usa_abertura:
             ret_bh.iloc[0] = (1.0 - self.custo) * (1.0 + intra_j.iloc[0]) - 1.0
         else:
             ret_bh.iloc[0] = (1.0 - self.custo) * (1.0 + ret_bh.iloc[0]) - 1.0
@@ -769,12 +812,13 @@ class Backtester:
         vendas = pd.Series(vendas_dict, dtype=float)
         win_rate, payoff = self._resumo_trades(ret_trades)
         trocas_j = pd.Series(trocas_vals, index=idx_j)
+        entradas_j = pd.Series(entradas_vals, index=idx_j, dtype=int)
         turnover_anual = float(trocas_j.mean() * self.a.fator)
         ret_bench = self._retornos_benchmark(ticker, idx_j)
         m_bench = self._metricas_benchmark(ret_est, ret_bench)
 
         pendente = None
-        if self.execucao == "abertura":
+        if usa_abertura:
             if em_posicao and pos.iloc[-1] == 0.0:
                 pendente = "Vender"
             elif not em_posicao and pos.iloc[-1] == 1.0 and not cooldown:
@@ -790,6 +834,7 @@ class Backtester:
             "r_bruto": r_j,
             "intra": intra_j,
             "trocas": trocas_j,
+            "entradas_barra": entradas_j,
             "benchmark": ret_bench,
             "m_est": self._metricas(ret_est, rf[janela]),
             "m_bh": self._metricas(ret_bh, rf[janela]),
@@ -809,9 +854,28 @@ class Backtester:
         ticker: str,
         min_barras: int = 20,
         inicio_corte: pd.Timestamp | None = None,
+        *,
+        pos_ef_override: pd.Series | None = None,
+        stop_loss_serie: pd.Series | None = None,
+        trailing_stop_serie: pd.Series | None = None,
+        atr_mult_serie: pd.Series | None = None,
+        atr_prev_serie: pd.Series | None = None,
     ) -> dict | None:
-        if self._usa_motor_eventos():
-            return self._rodar_ativo_eventos(ticker, min_barras=min_barras, inicio_corte=inicio_corte)
+        usa_stops_override = any(
+            s is not None and s.notna().any()
+            for s in (stop_loss_serie, trailing_stop_serie, atr_mult_serie)
+        )
+        if self._usa_motor_eventos() or usa_stops_override:
+            return self._rodar_ativo_eventos(
+                ticker,
+                min_barras=min_barras,
+                inicio_corte=inicio_corte,
+                pos_ef_override=pos_ef_override,
+                stop_loss_serie=stop_loss_serie,
+                trailing_stop_serie=trailing_stop_serie,
+                atr_mult_serie=atr_mult_serie,
+                atr_prev_serie=atr_prev_serie,
+            )
 
         a = self.a
         base = a.dados_precos[ticker].dropna()
@@ -825,22 +889,39 @@ class Backtester:
 
         rf = self._rf_ativo(ticker, idx)
 
-        pos = self._posicao(nativo)
-        if inicio_corte is None:
-            if pos.notna().sum() < 2:
-                return None
-            inicio = max(pos.first_valid_index(), idx[warmup - 1])
-        else:
-            if inicio_corte not in idx:
-                raise ValueError(f"`inicio_corte` ({inicio_corte}) não pertence ao índice do ativo {ticker}.")
+        if pos_ef_override is not None:
+            if inicio_corte is None or inicio_corte not in idx:
+                raise ValueError(
+                    f"`inicio_corte` ({inicio_corte}) deve pertencer ao índice do ativo {ticker} "
+                    "quando `pos_ef_override` é informado."
+                )
             inicio = inicio_corte
-        pos = pos.where(pos.index >= inicio, 0.0).fillna(0.0)
+            pos_ef = pd.Series(0.0, index=idx, dtype=float)
+            alinhado = pos_ef_override.reindex(idx)
+            pos_ef = pos_ef.where(alinhado.isna(), alinhado.astype(float))
+            pos_ef.loc[idx <= inicio] = 0.0
+            pos = pos_ef.shift(-1).fillna(pos_ef.iloc[-1])
+        else:
+            pos = self._posicao(nativo)
+            if inicio_corte is None:
+                if pos.notna().sum() < 2:
+                    return None
+                inicio = max(pos.first_valid_index(), idx[warmup - 1])
+            else:
+                if inicio_corte not in idx:
+                    raise ValueError(f"`inicio_corte` ({inicio_corte}) não pertence ao índice do ativo {ticker}.")
+                inicio = inicio_corte
+            pos = pos.where(pos.index >= inicio, 0.0).fillna(0.0)
+            pos_ef = pos.shift(1).fillna(0.0)
 
-        pos_ef = pos.shift(1).fillna(0.0)
         r = base.pct_change()
         trocas = pos_ef.diff().abs().fillna(0.0)
 
-        if self.execucao == "abertura":
+        has_ab_base = not a.dados_abertura.empty and ticker in a.dados_abertura.columns
+        has_ab_nat = not a.abertura_nativa.empty and ticker in a.abertura_nativa.columns
+        usa_abertura = self.execucao == "abertura" and has_ab_base
+
+        if usa_abertura:
             ab = a.dados_abertura[ticker].reindex(idx)
             ab = ab.where(ab > 0).fillna(base.shift(1)).fillna(base)
             gap = ab / base.shift(1) - 1.0
@@ -865,15 +946,16 @@ class Backtester:
         if len(ret_est) < min_barras:
             return None
 
-        if self.execucao == "abertura":
+        if usa_abertura:
             ret_bh.iloc[0] = (1.0 - self.custo) * (1.0 + intra_j.iloc[0]) - 1.0
         else:
             ret_bh.iloc[0] = (1.0 - self.custo) * (1.0 + ret_bh.iloc[0]) - 1.0
 
         mud = pos_ef_j.diff()
         mud.iloc[0] = pos_ef_j.iloc[0]
-        entradas = int((mud == 1).sum())
-        if self.execucao == "abertura":
+        entradas_j = (mud == 1).astype(int)
+        entradas = int(entradas_j.sum())
+        if usa_abertura and has_ab_nat:
             ab_nat = a.abertura_nativa[ticker].reindex(idx)
             ab_nat = ab_nat.where(ab_nat > 0).fillna(nativo.shift(1)).fillna(nativo)
             compras = ab_nat[mud.index[(mud == 1).values]]
@@ -891,7 +973,7 @@ class Backtester:
         m_bench = self._metricas_benchmark(ret_est, ret_bench)
 
         pendente = None
-        if self.execucao == "abertura" and pos.iloc[-1] != pos_ef.iloc[-1]:
+        if usa_abertura and pos.iloc[-1] != pos_ef.iloc[-1]:
             pendente = "Comprar" if pos.iloc[-1] == 1 else "Vender"
 
         return {
@@ -904,6 +986,7 @@ class Backtester:
             "r_bruto": r_j,
             "intra": intra_j,
             "trocas": trocas_j,
+            "entradas_barra": entradas_j,
             "benchmark": ret_bench,
             "m_est": self._metricas(ret_est, rf[janela]),
             "m_bh": self._metricas(ret_bh, rf[janela]),

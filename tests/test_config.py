@@ -6,7 +6,7 @@ import pytest
 
 from financas.analista import AnalistaQuantitativo
 from financas.backtester import Backtester
-from financas.config import ConfigAnalise, ConfigBacktest, carregar_config_yaml
+from financas.config import ConfigAnalise, ConfigBacktest, ConfigWalkForward, carregar_config_yaml
 
 
 def test_config_analise_valida_normaliza_tickers():
@@ -155,3 +155,14 @@ def test_carregar_config_yaml_com_secoes_nulas(tmp_path):
     cfg_a, cfg_b = carregar_config_yaml(yaml_bt_null)
     assert cfg_a.tickers == ["AAPL"]
     assert cfg_b.estrategia == "sma_rsi"
+
+
+def test_config_walkforward_rejeita_passo_maior_que_janela_teste():
+    """B1: passo > janela_teste criaria lacunas na curva OOS e deve ser rejeitado."""
+    with pytest.raises(ValueError, match="passo"):
+        ConfigWalkForward(janela_treino=40, janela_teste=10, passo=15)
+
+    cfg_contiguo = ConfigWalkForward(janela_treino=40, janela_teste=10, passo=10)
+    assert cfg_contiguo.passo == 10
+    cfg_sobreposto = ConfigWalkForward(janela_treino=40, janela_teste=10, passo=5)
+    assert cfg_sobreposto.passo == 5

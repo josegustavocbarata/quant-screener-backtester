@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from pathlib import Path
 
 import numpy as np
@@ -21,6 +22,7 @@ from financas import (
     bootstrap_sharpe,
     gerar_janelas_walkforward,
 )
+from financas.walkforward import _calcular_estabilidade_parametros, _calcular_wfe
 
 
 def _analista_sintetico(
@@ -163,12 +165,13 @@ def test_validador_rejeita_analista_vazio_serie_curta_e_grade_invalida():
             ),
         )
 
-    # Série curta demais para formar ao menos 1 fold (30 < 25 + 10)
+    # Série curta demais para formar ao menos 1 fold (30 < 35 + 10)
+    a_curto.rsi_janela = 5
     wf = ValidadorWalkForward(
         a_curto,
         config_backtest=ConfigBacktest(estrategia="sma"),
         config_walkforward=ConfigWalkForward(
-            janela_treino=25,
+            janela_treino=35,
             janela_teste=10,
             grade_parametros={"sma_curta": [3, 5], "sma_longa": [10, 12]},
         ),
@@ -210,14 +213,14 @@ def test_gerar_janelas_rolling_sem_sobreposicao():
 
 def test_gerar_janelas_anchored_expande_treino_e_preserva_nao_sobreposicao():
     idx = pd.date_range("2020-01-06", periods=100, freq="W-MON")
-    janelas = gerar_janelas_walkforward(idx, modo="anchored", janela_treino=40, janela_teste=15, passo=20)
+    janelas = gerar_janelas_walkforward(idx, modo="anchored", janela_treino=40, janela_teste=20, passo=20)
     assert len(janelas) == 3
 
     for k, j in enumerate(janelas):
         assert j.pos_inicio_treino == 0
         assert j.inicio_treino == idx[0]
         assert j.pos_fim_treino == 40 + k * 20
-        assert j.pos_fim_teste - j.pos_inicio_teste == 15
+        assert j.pos_fim_teste - j.pos_inicio_teste == 20
         assert j.fim_treino < j.inicio_teste
         if k > 0:
             assert janelas[k - 1].fim_teste < j.inicio_teste
@@ -383,14 +386,14 @@ def test_selecao_deterministica_corresponde_ao_melhor_criterio_no_treino(criteri
     pd.testing.assert_frame_equal(res1.folds, res2.folds)
     pd.testing.assert_series_equal(res1.retornos_oos, res2.retornos_oos)
 
-    # Confere manualmente no fold 1 que o vencedor realmente maximiza o critério no treino [0:60]
+    # Confere manualmente no fold 1 que o vencedor realmente maximiza o critério na subjanela IS comum [20:60]
     a_treino1 = _analista_sintetico(close.iloc[:60], open_s.iloc[:60])
     a_treino1.rsi_janela = 7
     mapa_chave = {"sharpe": "sharpe", "retorno_total": "total", "calmar": "calmar", "sortino": "sortino"}
     scores_manuais = {}
     for c in combos:
         bt_m = Backtester(a_treino1, estrategia="sma", custo=0.001, caixa_rende_rf=False, **c)
-        r_m = bt_m._rodar_ativo("TEST", min_barras=2)
+        r_m = bt_m._rodar_ativo("TEST", min_barras=2, inicio_corte=close.index[19])
         assert r_m is not None
         scores_manuais[tuple(sorted(c.items()))] = r_m["m_est"][mapa_chave[criterio]]
 
@@ -480,9 +483,9 @@ def test_folds_sem_trades_suficientes_caem_para_caixa_com_aviso(caplog):
 
 def test_fallback_parcial_um_fold_sem_trades_e_outros_validos():
     """Fold 1 plano (sem trades) cai para caixa; Fold 2 oscilatório seleciona parâmetros normalmente."""
-    idx = pd.date_range("2020-01-06", periods=110, freq="W-MON")
-    t = np.arange(70, dtype=float)
-    osc = 100.0 * np.exp(0.002 * t + 0.25 * np.sin(2.0 * np.pi * t / 12.0))
+    idx = pd.date_range("2020-01-06", periods=100, freq="W-MON")
+    t = np.arange(60, dtype=float)
+    osc = 100.0 * np.exp(0.002 * t + 0.25 * np.sin(2.0 * np.pi * t / 10.0))
     precos = np.concatenate([np.full(40, 100.0), osc])
     close = pd.Series(precos, index=idx)
     a = _analista_sintetico(close)
@@ -493,14 +496,14 @@ def test_fallback_parcial_um_fold_sem_trades_e_outros_validos():
         modo="rolling",
         janela_treino=40,
         janela_teste=20,
-        passo=30,
+        passo=20,
         grade_parametros={"sma_curta": [2, 4], "sma_longa": [8, 12]},
         criterio_selecao="retorno_total",
-        min_trades_treino=2,
+        min_trades_treino=1,
         n_amostras_bootstrap=100,
     )
     res = ValidadorWalkForward.de_config(a, cfg_bt, cfg_wf).executar_ativo("TEST")
-    assert len(res.folds) == 2
+    assert len(res.folds) == 3
     assert bool(res.folds.iloc[0]["elegivel"]) is False
     assert bool(res.folds.iloc[1]["elegivel"]) is True
     assert res.folds.iloc[1]["parametros"] is not None
@@ -548,21 +551,22 @@ def test_encadeamento_curva_oos_wfe_estabilidade_e_bootstrap():
     assert np.isclose(res.curva_patrimonio_oos.iloc[-1], prod_folds, rtol=1e-10)
     assert np.isclose(res.metricas_oos["retorno_total"], prod_folds - 1.0, rtol=1e-10)
 
-    # 3) WFE consistente com razão anualizada OOS / IS (protegido contra IS <= 0)
-    cagr_is_med = res.wfe["retorno_anualizado_is"]
-    cagr_oos = res.wfe["retorno_anualizado_oos"]
-    assert np.isclose(cagr_oos, res.metricas_oos["cagr"], equal_nan=True)
-    if np.isfinite(cagr_is_med) and cagr_is_med > 1e-12:
-        assert np.isclose(res.wfe["wfe_retorno"], cagr_oos / cagr_is_med, rtol=1e-10)
+    # 3) WFE consistente com razão anualizada por barra OOS / IS (protegido contra denominador baixo)
+    ret_is_med = res.wfe["retorno_anualizado_is"]
+    ret_oos_med = res.wfe["retorno_anualizado_oos"]
+    assert "wfe_indefinido" in res.wfe
+    if np.isfinite(ret_is_med) and ret_is_med >= 0.01:
+        assert np.isclose(res.wfe["wfe_retorno"], ret_oos_med / ret_is_med, rtol=1e-10)
     else:
         assert np.isnan(res.wfe["wfe_retorno"])
 
     sharpe_is_med = res.wfe["sharpe_is_medio"]
     sharpe_oos = res.wfe["sharpe_oos"]
-    if np.isfinite(sharpe_is_med) and sharpe_is_med > 1e-12:
+    if np.isfinite(sharpe_is_med) and sharpe_is_med >= 0.1:
         assert np.isclose(res.wfe["wfe_sharpe"], sharpe_oos / sharpe_is_med, rtol=1e-10)
     else:
         assert np.isnan(res.wfe["wfe_sharpe"])
+        assert res.wfe["wfe_indefinido"] is True
 
     # 4) Estabilidade de parâmetros
     estab = res.estabilidade_parametros
@@ -722,8 +726,8 @@ def test_walkforward_com_fixture_offline_sample_prices():
     cfg_bt = ConfigBacktest(estrategia="sma", custo=0.001, caixa_rende_rf=False)
     cfg_wf = ConfigWalkForward(
         modo="rolling",
-        janela_treino=36,
-        janela_teste=14,
+        janela_treino=44,
+        janela_teste=12,
         grade_parametros={"sma_curta": [3, 5, 8], "sma_longa": [12, 18, 24]},
         criterio_selecao="sharpe",
         min_trades_treino=1,
@@ -776,3 +780,592 @@ def test_grade_parametros_default_funciona_para_todas_estrategias(estrategia):
     resumo = wf.executar()
     assert "TEST" in resumo.index
     assert len(wf.resultados["TEST"].folds) == 4
+
+
+# ------------------------------------------------------------------
+# 8. Regressivos do 2º lote de revisão técnica (A1, A2, M1-M6, B1-B4)
+# ------------------------------------------------------------------
+def test_encadeamento_continuo_posicao_e_gap_entre_folds_sem_custo_duplicado():
+    """A1: sinal contínuo == 1 entre folds paga só 1 entrada e captura gap noturno na fronteira."""
+    idx = pd.date_range("2022-01-03", periods=80, freq="W-MON")
+    close = pd.Series(100.0 * (1.01 ** np.arange(80)), index=idx)
+    open_s = close.shift(1).fillna(close.iloc[0])
+
+    # Na primeira barra do Fold 2 (pos=60), cria gap noturno de +20% e alta intrabarra de +2%
+    open_s.iloc[60] = close.iloc[59] * 1.20
+    close.iloc[60] = open_s.iloc[60] * 1.02
+    # Mantém a tendência crescente após pos=60 sem distorcer os demais gaps
+    for k in range(61, 80):
+        open_s.iloc[k] = close.iloc[k - 1]
+        close.iloc[k] = open_s.iloc[k] * 1.01
+
+    a = _analista_sintetico(close, open_s)
+    a.rsi_janela = 5
+    custo = 0.01
+    cfg_wf = ConfigWalkForward(
+        modo="rolling",
+        janela_treino=40,
+        janela_teste=20,
+        passo=20,
+        grade_parametros={"sma_curta": [2], "sma_longa": [8]},
+        criterio_selecao="retorno_total",
+        min_trades_treino=1,
+        n_amostras_bootstrap=50,
+    )
+
+    for cfg_bt in (
+        ConfigBacktest(estrategia="sma", custo=custo, caixa_rende_rf=False, execucao="abertura"),
+        ConfigBacktest(
+            estrategia="sma",
+            custo=custo,
+            slippage_base=1e-12,
+            caixa_rende_rf=False,
+            execucao="abertura",
+        ),
+    ):
+        res = ValidadorWalkForward.de_config(a, cfg_bt, cfg_wf).executar_ativo("TEST")
+        assert len(res.folds) == 2
+        assert res.metricas_oos["trades_total"] == 1
+        assert int(res.folds.iloc[0]["trades_oos"]) == 1
+        assert int(res.folds.iloc[1]["trades_oos"]) == 0
+
+        # Na fronteira Fold 1 -> Fold 2 (pos=60), captura gap (+20%) e intra (+2%) sem pagar custo
+        esperado_fronteira = close.iloc[60] / close.iloc[59] - 1.0
+        assert np.isclose(res.retornos_oos.loc[idx[60]], esperado_fronteira, atol=1e-9)
+
+        # Patrimônio final OOS equivale a entrar uma única vez na abertura de pos=40 e segurar até pos=79
+        eq_esperada_final = (1.0 - custo) * (close.iloc[79] / open_s.iloc[40])
+        assert np.isclose(res.curva_patrimonio_oos.iloc[-1], eq_esperada_final, rtol=1e-8)
+
+
+def test_encadeamento_continuo_ir_prejuizo_acumulado_mes_e_custo_aquisicao():
+    """A2: carrega equity, prejuizo_acumulado, vendas mensais e custo de aquisição sem partir meses."""
+    # Frequência diária para que a fronteira entre Fold 1 e Fold 2 caia no meio do mesmo mês calendário
+    idx = pd.bdate_range("2023-01-02", periods=90)
+    precos = np.full(90, 100.0, dtype=float)
+    # Treino [0:50]: oscilação que gera trades válidos
+    for k in range(50):
+        precos[k] = 100.0 + 15.0 * np.sin(2.0 * np.pi * k / 10.0)
+    # Fold 1 OOS [50:70]: sobe para entrar, depois cai forte gerando saída com prejuízo (cria prejuízo acumulado)
+    # e entra novamente em tendência perto da fronteira (pos=68..69) levando custo_aquisicao aberto para o Fold 2
+    for k in range(50, 56):
+        precos[k] = 100.0 + 3.0 * (k - 49)  # sobe até 118
+    for k in range(56, 63):
+        precos[k] = 118.0 - 6.0 * (k - 55)  # cai até 76 -> sai com prejuízo relevante!
+    for k in range(63, 70):
+        precos[k] = 76.0 + 5.0 * (k - 62)  # volta a subir até 111 -> reentra comprado antes da fronteira
+    # Fold 2 OOS [70:90]: continua subindo e depois realiza lucro no mesmo mês da fronteira + mês seguinte
+    for k in range(70, 78):
+        precos[k] = 111.0 + 5.0 * (k - 69)  # sobe até 151
+    for k in range(78, 84):
+        precos[k] = 151.0 - 8.0 * (k - 77)  # cai para 103 -> fecha posição com lucro que compensa prejuízo do Fold 1
+    for k in range(84, 90):
+        precos[k] = 103.0 + 4.0 * (k - 83)
+
+    close = pd.Series(precos, index=idx)
+    open_s = close.shift(1).fillna(close.iloc[0])
+    a = _analista_sintetico(close, open_s, intervalo="1d")
+    a.rsi_janela = 4
+
+    cfg_bt = ConfigBacktest(
+        estrategia="sma",
+        sma_curta=2,
+        sma_longa=5,
+        custo=0.001,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        capital_inicial=100_000.0,
+        aliquota_ir=0.15,
+        isencao_mensal_ir=20_000.0,
+    )
+    cfg_wf = ConfigWalkForward(
+        modo="rolling",
+        janela_treino=50,
+        janela_teste=20,
+        passo=20,
+        grade_parametros={"sma_curta": [2], "sma_longa": [5]},
+        criterio_selecao="retorno_total",
+        min_trades_treino=1,
+        n_amostras_bootstrap=50,
+    )
+
+    res_wf = ValidadorWalkForward.de_config(a, cfg_bt, cfg_wf).executar_ativo("TEST")
+    assert len(res_wf.folds) == 2
+
+    # Com grade fixa de 1 combinação, a simulação OOS contínua deve coincidir exatamente com Backtester único
+    bt_ref = Backtester.de_config(a, cfg_bt)
+    res_ref = bt_ref._rodar_ativo("TEST", min_barras=1, inicio_corte=idx[49])
+    assert res_ref is not None
+
+    pd.testing.assert_series_equal(res_wf.retornos_oos, res_ref["estrategia"], atol=1e-12)
+    assert np.isclose(res_wf.metricas_oos["ir_pago"], res_ref["ir_pago"], atol=1e-10)
+
+
+def test_validacao_janela_treino_contra_max_warmup():
+    """M1: ValidadorWalkForward exige janela_treino - max_warmup >= 20 na configuração."""
+    close, open_s = _serie_oscilatoria(n=100, seed=17)
+    a = _analista_sintetico(close, open_s)
+    a.rsi_janela = 5
+
+    # max_warmup = 15 (sma_longa=15); 30 - 15 = 15 < 20 -> deve rejeitar
+    with pytest.raises(ValueError, match="max_warmup|aquecimento|janela_treino"):
+        ValidadorWalkForward(
+            a,
+            config_backtest=ConfigBacktest(estrategia="sma"),
+            config_walkforward=ConfigWalkForward(
+                janela_treino=30,
+                janela_teste=10,
+                grade_parametros={"sma_curta": [3], "sma_longa": [10, 15]},
+            ),
+        )
+
+    # max_warmup = 25 (atr_janela=25 com atr_mult ativo); 40 - 25 = 15 < 20 -> deve rejeitar
+    with pytest.raises(ValueError, match="max_warmup|aquecimento|janela_treino"):
+        ValidadorWalkForward(
+            a,
+            config_backtest=ConfigBacktest(estrategia="sma", atr_mult=2.0),
+            config_walkforward=ConfigWalkForward(
+                janela_treino=40,
+                janela_teste=10,
+                grade_parametros={"sma_curta": [3], "sma_longa": [10], "atr_janela": [14, 25]},
+            ),
+        )
+
+    # Exatamente 20 barras úteis (35 - 15 == 20) -> deve aceitar
+    wf_ok = ValidadorWalkForward(
+        a,
+        config_backtest=ConfigBacktest(estrategia="sma"),
+        config_walkforward=ConfigWalkForward(
+            janela_treino=35,
+            janela_teste=10,
+            grade_parametros={"sma_curta": [3], "sma_longa": [10, 15]},
+        ),
+    )
+    assert wf_ok is not None
+
+
+def test_janela_is_comum_para_todos_candidatos_da_grade():
+    """M1: todos os candidatos da grade são avaliados sobre a mesma subjanela IS [max_warmup:janela_treino]."""
+    idx = pd.date_range("2021-01-04", periods=65, freq="W-MON")
+    # Barras 0..24: forte queda seguida de reversão (se sma_longa=5 for avaliado antes de pos=25, pega esse ruído)
+    # Barras 25..64: tendência estritamente crescente (tanto sma_longa=5 quanto sma_longa=25 ficam 100% comprados)
+    precos = np.empty(65, dtype=float)
+    precos[:12] = np.linspace(100.0, 200.0, 12)
+    precos[12:25] = np.linspace(200.0, 110.0, 13)
+    precos[25:] = np.linspace(120.0, 250.0, 40)
+
+    close = pd.Series(precos, index=idx)
+    a = _analista_sintetico(close)
+    a.rsi_janela = 4
+
+    cfg_bt = ConfigBacktest(estrategia="sma", custo=0.0, caixa_rende_rf=False, execucao="fechamento")
+    cfg_wf = ConfigWalkForward(
+        modo="rolling",
+        janela_treino=45,
+        janela_teste=20,
+        grade_parametros=[
+            {"sma_curta": 2, "sma_longa": 5},
+            {"sma_curta": 2, "sma_longa": 25},
+        ],
+        criterio_selecao="retorno_total",
+        min_trades_treino=1,
+        n_amostras_bootstrap=50,
+    )
+    res = ValidadorWalkForward.de_config(a, cfg_bt, cfg_wf).executar_ativo("TEST")
+
+    # Compara score_is com a avaliação manual na subjanela comum idx[25:45] (inicio_corte = idx[24])
+    a_tr = _analista_sintetico(close.iloc[:45])
+    a_tr.rsi_janela = 4
+    bt_5 = Backtester(
+        a_tr,
+        estrategia="sma",
+        sma_curta=2,
+        sma_longa=5,
+        custo=0.0,
+        caixa_rende_rf=False,
+        execucao="fechamento",
+    )
+    r_5_comum = bt_5._rodar_ativo("TEST", min_barras=2, inicio_corte=idx[24])
+    r_5_sem_corte = bt_5._rodar_ativo("TEST", min_barras=2)
+    assert r_5_comum is not None and r_5_sem_corte is not None
+    # Garante que sem janela comum os retornos seriam distintos
+    assert not np.isclose(r_5_comum["m_est"]["total"], r_5_sem_corte["m_est"]["total"], atol=1e-4)
+
+    # O score_is registrado no fold 1 deve ser exatamente o da janela comum idx[25:45]
+    assert np.isclose(res.folds.iloc[0]["score_is"], r_5_comum["m_est"]["total"], atol=1e-12)
+
+
+def test_rolling_oos_preserva_ewm_e_maquina_de_estados_sem_reiniciar():
+    """B4: modo rolling usa contexto causal idx[:pos_fim_teste] no OOS para não reiniciar RSI/estado."""
+    idx = pd.date_range("2021-01-04", periods=80, freq="W-MON")
+    precos = np.full(80, 100.0, dtype=float)
+    # Barras 0..10: queda acentuada derruba RSI < 35 (entra comprado: estado=1)
+    precos[:11] = np.linspace(100.0, 60.0, 11)
+    # Barras 11..79: leve oscilação lateral/altista mantendo RSI sempre entre 40 e 65
+    # (nunca dispara nova entrada < 35 nem saída > 75!)
+    for k in range(11, 80):
+        precos[k] = precos[k - 1] * (1.006 if k % 2 == 1 else 0.996)
+
+    close = pd.Series(precos, index=idx)
+    a = _analista_sintetico(close)
+    a.rsi_janela = 5
+
+    # Confirma que a série completa mantém estado == 1 em todo o período [40:70]
+    bt_full = Backtester(
+        a,
+        estrategia="rsi",
+        sma_curta=2,
+        sma_longa=6,
+        rsi_entrada=30.0,
+        rsi_saida=75.0,
+        custo=0.0,
+        caixa_rende_rf=False,
+        execucao="fechamento",
+    )
+    pos_full = bt_full._posicao(close)
+    assert (pos_full.iloc[39:70] == 1.0).all()
+
+    cfg_bt = ConfigBacktest(
+        estrategia="rsi",
+        sma_curta=2,
+        sma_longa=6,
+        custo=0.0,
+        caixa_rende_rf=False,
+        execucao="fechamento",
+    )
+    cfg_wf = ConfigWalkForward(
+        modo="rolling",
+        janela_treino=40,
+        janela_teste=15,
+        passo=15,
+        grade_parametros={"rsi_entrada": [30.0], "rsi_saida": [75.0]},
+        criterio_selecao="retorno_total",
+        min_trades_treino=0,
+        n_amostras_bootstrap=50,
+    )
+    res = ValidadorWalkForward.de_config(a, cfg_bt, cfg_wf).executar_ativo("TEST")
+    assert len(res.folds) == 2
+
+    # Se Fold 2 reiniciasse o estado em pos=15 (após a queda de 0..10), ficaria zerado (retorno 0.0)!
+    # Com contexto causal idx[:pos_fim_teste], mantém posição aberta no Fold 2 com retornos iguais ao ativo.
+    ret_fold2 = res.retornos_oos.loc[idx[55:70]]
+    ret_ativo_fold2 = close.pct_change().loc[idx[55:70]]
+    pd.testing.assert_series_equal(ret_fold2, ret_ativo_fold2, atol=1e-12)
+
+
+def test_ordenacao_segura_com_none_na_grade_e_estabilidade():
+    """M2: None em grade_parametros (ex.: stop_loss=[None, 0.05]) não lança TypeError."""
+    # 1) Diretamente em _calcular_estabilidade_parametros com empate entre None e 0.05
+    estab = _calcular_estabilidade_parametros(
+        [
+            {"sma_curta": 3, "sma_longa": 10, "stop_loss": 0.05},
+            {"sma_curta": 3, "sma_longa": 10, "stop_loss": None},
+        ]
+    )
+    assert estab["n_folds_validos"] == 2
+    assert estab["combinacao_mais_frequente"]["stop_loss"] is None
+    assert estab["por_parametro"]["stop_loss"]["moda"] is None
+
+    # 2) Desempate completo em ValidadorWalkForward (série crescente onde stop nunca dispara -> empate exato)
+    idx = pd.date_range("2021-01-04", periods=80, freq="W-MON")
+    close = pd.Series(np.linspace(100.0, 200.0, 80), index=idx)
+    a = _analista_sintetico(close)
+    a.rsi_janela = 5
+
+    cfg_bt = ConfigBacktest(estrategia="sma", custo=0.0, caixa_rende_rf=False)
+    cfg_wf = ConfigWalkForward(
+        modo="rolling",
+        janela_treino=40,
+        janela_teste=20,
+        grade_parametros={"sma_curta": [3], "sma_longa": [10], "stop_loss": [0.05, None]},
+        criterio_selecao="retorno_total",
+        min_trades_treino=1,
+        n_amostras_bootstrap=50,
+    )
+    res = ValidadorWalkForward.de_config(a, cfg_bt, cfg_wf).executar_ativo("TEST")
+    assert len(res.folds) == 2
+    assert res.folds.iloc[0]["parametros"]["stop_loss"] is None
+    assert res.estabilidade_parametros["por_parametro"]["stop_loss"]["moda"] is None
+
+
+def test_wfe_usa_apenas_folds_elegiveis_e_piso_denominador_com_wfe_indefinido():
+    """M3: WFE compara IS e OOS apenas sobre folds elegíveis e aplica piso material no denominador."""
+    # 1) Teste direto: denominador Sharpe IS positivo porém abaixo do piso 0.1 -> wfe_indefinido=True
+    df_piso = pd.DataFrame(
+        [
+            {
+                "fold": 1,
+                "elegivel": True,
+                "n_barras_treino": 50,
+                "n_barras_is": 30,
+                "n_barras_teste": 20,
+                "retorno_medio_barra_is": 0.002,
+                "retorno_medio_barra_oos": 0.001,
+                "cagr_is": 0.10,
+                "sharpe_is": 0.05,
+                "sharpe_oos": 0.50,
+            }
+        ]
+    )
+    ret_oos_1 = pd.Series([0.001, 0.003] * 10, index=pd.date_range("2022-01-03", periods=20, freq="W-MON"))
+    rf_oos_1 = pd.Series(0.0, index=ret_oos_1.index)
+    wfe_piso = _calcular_wfe(
+        df_piso,
+        retornos_oos=ret_oos_1,
+        rf_oos=rf_oos_1,
+        datas_elegiveis=ret_oos_1.index,
+        fator=52,
+    )
+    assert np.isnan(wfe_piso["wfe_sharpe"])
+    assert wfe_piso["wfe_indefinido"] is True
+
+    # 2) Fold 1 fallback com RF alto (+0.8%/barra) NÃO pode contaminar o OOS usado na WFE do Fold 2 elegível
+    idx = pd.date_range("2020-01-06", periods=80, freq="W-MON")
+    t = np.arange(40, dtype=float)
+    # Fold 1 treino [0:40] plano (0 trades -> fallback), Fold 2 treino [20:60] com forte alta + oscilação
+    subida = 100.0 * np.exp(0.03 * t + 0.04 * np.sin(2.0 * np.pi * t / 6.0))
+    precos = np.concatenate([np.full(40, 100.0), subida])
+    close = pd.Series(precos, index=idx)
+    rf = pd.Series(0.0, index=idx)
+    # RF distinto apenas na janela OOS do Fold 1 (pos=40..59), mantendo excesso positivo no treino do Fold 2
+    rf.iloc[40:60] = 0.008
+    a = _analista_sintetico(close, rf=rf)
+    a.rsi_janela = 4
+
+    cfg_bt = ConfigBacktest(estrategia="sma", custo=0.0, caixa_rende_rf=True, execucao="fechamento")
+    cfg_wf = ConfigWalkForward(
+        modo="rolling",
+        janela_treino=40,
+        janela_teste=20,
+        passo=20,
+        grade_parametros={"sma_curta": [2], "sma_longa": [6]},
+        criterio_selecao="retorno_total",
+        min_trades_treino=1,
+        n_amostras_bootstrap=50,
+    )
+    res = ValidadorWalkForward.de_config(a, cfg_bt, cfg_wf).executar_ativo("TEST")
+    assert len(res.folds) == 2
+    assert bool(res.folds.iloc[0]["elegivel"]) is False
+    assert bool(res.folds.iloc[1]["elegivel"]) is True
+
+    # retorno_medio_barra_oos da WFE deve coincidir com a média APENAS do Fold 2 (pos=60..79)
+    media_fold2 = float(res.retornos_oos.iloc[20:].mean())
+    media_todos = float(res.retornos_oos.mean())
+    assert not np.isclose(media_fold2, media_todos, atol=1e-4)
+    assert np.isclose(res.wfe["retorno_medio_barra_oos"], media_fold2, atol=1e-12)
+    assert np.isclose(res.wfe["retorno_anualizado_oos"], media_fold2 * a.fator, atol=1e-12)
+    assert res.wfe["wfe_indefinido"] is False
+    assert np.isfinite(res.wfe["wfe_retorno"])
+    assert np.isfinite(res.wfe["wfe_sharpe"])
+
+
+@pytest.mark.parametrize("criterio", ["calmar", "sortino"])
+def test_calmar_e_sortino_ranqueiam_retorno_positivo_sem_drawdown_como_inf(criterio):
+    """M4: candidato com ganho positivo e drawdown/downside zero recebe +inf no ranqueamento (não NaN)."""
+    idx = pd.date_range("2021-01-04", periods=60, freq="W-MON")
+    # Série estritamente crescente: retorno positivo todo período, max_dd == 0 e desvio_neg == 0
+    close = pd.Series(100.0 * (1.015 ** np.arange(60)), index=idx)
+    a = _analista_sintetico(close)
+    a.rsi_janela = 4
+
+    cfg_bt = ConfigBacktest(estrategia="sma", custo=0.0, caixa_rende_rf=False, execucao="fechamento")
+    cfg_wf = ConfigWalkForward(
+        modo="rolling",
+        janela_treino=40,
+        janela_teste=20,
+        grade_parametros={"sma_curta": [2], "sma_longa": [8]},
+        criterio_selecao=criterio,
+        min_trades_treino=1,
+        n_amostras_bootstrap=50,
+    )
+    res = ValidadorWalkForward.de_config(a, cfg_bt, cfg_wf).executar_ativo("TEST")
+    assert len(res.folds) == 1
+    assert bool(res.folds.iloc[0]["elegivel"]) is True
+    assert res.folds.iloc[0]["parametros"] == {"sma_curta": 2, "sma_longa": 8}
+    assert math.isinf(res.folds.iloc[0]["score_is"]) and res.folds.iloc[0]["score_is"] > 0
+
+
+def test_carteira_oos_trunca_em_fim_comum_sem_preencher_fold_faltante():
+    """M5: carteira OOS trunca em fim_comum = min(ultimo_indice) quando um ativo tem menos folds."""
+    idx = pd.date_range("2020-01-06", periods=130, freq="W-MON")
+    close_us, open_us = _serie_oscilatoria(n=130, seed=13)
+    close_br, open_br = _serie_oscilatoria(n=130, seed=29)
+    close_us.index = idx
+    open_us.index = idx
+    close_br.index = idx
+    open_br.index = idx
+
+    # B3 tem 18 feriados a mais -> forma 1 fold OOS a menos que AAPL (termina antes!)
+    feriados_br = list(range(5, 125, 7))
+    close_br.iloc[feriados_br] = np.nan
+    open_br.iloc[feriados_br] = np.nan
+
+    a = AnalistaQuantitativo(["AAPL", "PETR4.SA"], periodo="5y", intervalo="1wk", moeda_base="USD")
+    a.rsi_janela = 6
+    a.moeda_efetiva = "USD"
+    a.mercado_de = {"AAPL": "US", "PETR4.SA": "BR"}
+    a.moeda_de = {"AAPL": "USD", "PETR4.SA": "BRL"}
+    a.escala_de = {"AAPL": 1.0, "PETR4.SA": 1.0}
+    a.dados_precos = pd.DataFrame({"AAPL": close_us, "PETR4.SA": close_br}, index=idx)
+    a.dados_abertura = pd.DataFrame({"AAPL": open_us, "PETR4.SA": open_br}, index=idx)
+    a.precos_nativos = a.dados_precos.copy()
+    a.abertura_nativa = a.dados_abertura.copy()
+    a.taxas_livres = pd.DataFrame({"AAPL": 0.0, "PETR4.SA": 0.0}, index=idx)
+
+    cfg_bt = ConfigBacktest(estrategia="sma", custo=0.001, caixa_rende_rf=False)
+    cfg_wf = ConfigWalkForward(
+        modo="rolling",
+        janela_treino=50,
+        janela_teste=20,
+        grade_parametros={"sma_curta": [3, 6], "sma_longa": [12, 18]},
+        criterio_selecao="sharpe",
+        min_trades_treino=1,
+        n_amostras_bootstrap=50,
+    )
+    wf = ValidadorWalkForward.de_config(a, cfg_bt, cfg_wf)
+    wf.executar()
+
+    fim_aapl = wf.resultados["AAPL"].retornos_oos.index[-1]
+    fim_petr = wf.resultados["PETR4.SA"].retornos_oos.index[-1]
+    assert fim_petr < fim_aapl
+    assert wf.carteira_oos is not None
+    fim_comum = min(fim_aapl, fim_petr)
+    assert wf.carteira_oos["retornos"].index[-1] <= fim_comum
+
+
+def test_carteira_oos_bloqueia_moedas_mistas_em_modo_local():
+    """M6: moeda_efetiva == 'local' com ativos BRL e USD bloqueia agregação da carteira."""
+    close_us, open_us = _serie_oscilatoria(n=100, seed=5)
+    close_br, open_br = _serie_oscilatoria(n=100, seed=8)
+    idx = close_us.index
+    close_br.index = idx
+    open_br.index = idx
+
+    a = AnalistaQuantitativo(["AAPL", "PETR4.SA"], periodo="5y", intervalo="1wk", moeda_base="local")
+    a.rsi_janela = 6
+    a.moeda_efetiva = "local"
+    a.mercado_de = {"AAPL": "US", "PETR4.SA": "BR"}
+    a.moeda_de = {"AAPL": "USD", "PETR4.SA": "BRL"}
+    a.escala_de = {"AAPL": 1.0, "PETR4.SA": 1.0}
+    a.dados_precos = pd.DataFrame({"AAPL": close_us, "PETR4.SA": close_br}, index=idx)
+    a.dados_abertura = pd.DataFrame({"AAPL": open_us, "PETR4.SA": open_br}, index=idx)
+    a.precos_nativos = a.dados_precos.copy()
+    a.abertura_nativa = a.dados_abertura.copy()
+    a.taxas_livres = pd.DataFrame({"AAPL": 0.0, "PETR4.SA": 0.0}, index=idx)
+
+    cfg_bt = ConfigBacktest(estrategia="sma", custo=0.001, caixa_rende_rf=False)
+    cfg_wf = ConfigWalkForward(
+        modo="rolling",
+        janela_treino=45,
+        janela_teste=20,
+        grade_parametros={"sma_curta": [3, 6], "sma_longa": [12, 16]},
+        criterio_selecao="sharpe",
+        min_trades_treino=1,
+        n_amostras_bootstrap=50,
+    )
+    wf = ValidadorWalkForward.de_config(a, cfg_bt, cfg_wf)
+    with pytest.raises(ValueError, match="moeda"):
+        wf.executar()
+
+    # Já dois ativos da MESMA moeda em modo local (ambos BRL) devem funcionar normalmente
+    a_brl = AnalistaQuantitativo(["PETR4.SA", "VALE3.SA"], periodo="5y", intervalo="1wk", moeda_base="local")
+    a_brl.rsi_janela = 6
+    a_brl.moeda_efetiva = "local"
+    a_brl.mercado_de = {"PETR4.SA": "BR", "VALE3.SA": "BR"}
+    a_brl.moeda_de = {"PETR4.SA": "BRL", "VALE3.SA": "BRL"}
+    a_brl.escala_de = {"PETR4.SA": 1.0, "VALE3.SA": 1.0}
+    a_brl.dados_precos = pd.DataFrame({"PETR4.SA": close_br, "VALE3.SA": close_us}, index=idx)
+    a_brl.dados_abertura = pd.DataFrame({"PETR4.SA": open_br, "VALE3.SA": open_us}, index=idx)
+    a_brl.precos_nativos = a_brl.dados_precos.copy()
+    a_brl.abertura_nativa = a_brl.dados_abertura.copy()
+    a_brl.taxas_livres = pd.DataFrame({"PETR4.SA": 0.0, "VALE3.SA": 0.0}, index=idx)
+
+    wf_brl = ValidadorWalkForward.de_config(a_brl, cfg_bt, cfg_wf)
+    resumo_brl = wf_brl.executar()
+    assert "CARTEIRA (peso igual)" in resumo_brl.index
+
+
+def test_gerar_janelas_rejeita_passo_maior_que_janela_teste():
+    """B1: gerar_janelas_walkforward rejeita passo > janela_teste para evitar lacunas OOS."""
+    idx = pd.date_range("2020-01-06", periods=100, freq="W-MON")
+    with pytest.raises(ValueError, match="passo"):
+        gerar_janelas_walkforward(idx, modo="rolling", janela_treino=40, janela_teste=10, passo=15)
+
+
+def test_trades_oos_total_deduplicado_quando_passo_menor_que_janela_teste():
+    """B2: com passo < janela_teste, trades_oos_total é contado pós-deduplicação sem dobrar sobreposição."""
+    close, open_s = _serie_oscilatoria(n=120, seed=11)
+    a = _analista_sintetico(close, open_s)
+    a.rsi_janela = 6
+
+    cfg_bt = ConfigBacktest(estrategia="sma", sma_curta=3, sma_longa=10, custo=0.001, caixa_rende_rf=False)
+    cfg_wf = ConfigWalkForward(
+        modo="rolling",
+        janela_treino=50,
+        janela_teste=20,
+        passo=10,
+        grade_parametros={"sma_curta": [3], "sma_longa": [10]},
+        criterio_selecao="retorno_total",
+        min_trades_treino=1,
+        n_amostras_bootstrap=50,
+    )
+    res = ValidadorWalkForward.de_config(a, cfg_bt, cfg_wf).executar_ativo("TEST")
+
+    # Com grade fixa de 1 combinação, o total deduplicado deve igualar o backtest contínuo único
+    bt_ref = Backtester.de_config(a, cfg_bt)
+    res_ref = bt_ref._rodar_ativo("TEST", min_barras=1, inicio_corte=close.index[49])
+    assert res_ref is not None
+    assert res.metricas_oos["trades_total"] == int(res_ref["trades"])
+    assert res.metricas_oos["trades_total"] < int(res.folds["trades_oos"].sum())
+
+
+def test_buy_and_hold_verifica_coluna_ticker_em_dados_abertura():
+    """B3: dados_abertura não vazio mas sem a coluna do ticker não lança KeyError nem zera 1ª barra BH."""
+    idx = pd.date_range("2021-01-04", periods=80, freq="W-MON")
+    close_aapl = pd.Series(100.0 * (1.01 ** np.arange(80)), index=idx)
+    close_petr = pd.Series(50.0 * (1.02 ** np.arange(80)), index=idx)
+
+    a = AnalistaQuantitativo(["AAPL", "PETR4.SA"], periodo="3y", intervalo="1wk", moeda_base="USD")
+    a.rsi_janela = 5
+    a.moeda_efetiva = "USD"
+    a.mercado_de = {"AAPL": "US", "PETR4.SA": "BR"}
+    a.moeda_de = {"AAPL": "USD", "PETR4.SA": "BRL"}
+    a.escala_de = {"AAPL": 1.0, "PETR4.SA": 1.0}
+    a.dados_precos = pd.DataFrame({"AAPL": close_aapl, "PETR4.SA": close_petr}, index=idx)
+    # dados_abertura tem APENAS AAPL (não vazio, porém sem PETR4.SA)
+    a.dados_abertura = pd.DataFrame({"AAPL": close_aapl}, index=idx)
+    a.precos_nativos = a.dados_precos.copy()
+    a.abertura_nativa = a.dados_abertura.copy()
+    a.taxas_livres = pd.DataFrame({"AAPL": 0.0, "PETR4.SA": 0.0}, index=idx)
+
+    custo = 0.001
+    cfg_bt = ConfigBacktest(estrategia="sma", custo=custo, caixa_rende_rf=False, execucao="abertura")
+    cfg_wf = ConfigWalkForward(
+        modo="rolling",
+        janela_treino=40,
+        janela_teste=20,
+        grade_parametros={"sma_curta": [3], "sma_longa": [10]},
+        criterio_selecao="retorno_total",
+        min_trades_treino=1,
+        n_amostras_bootstrap=50,
+    )
+    res = ValidadorWalkForward.de_config(a, cfg_bt, cfg_wf).executar_ativo("PETR4.SA")
+    # Sem coluna de abertura para PETR4.SA, BH usa retorno close-to-close (+2%) na 1ª barra com custo
+    esperado_bh0 = (1.0 - custo) * (1.0 + 0.02) - 1.0
+    assert np.isclose(res.retornos_bh_oos.iloc[0], esperado_bh0, atol=1e-12)
+
+    # Backtester direto (vetorizado e eventos) também deve checar ticker in dados_abertura.columns sem KeyError
+    res_bt = Backtester.de_config(a, cfg_bt)._rodar_ativo("PETR4.SA", min_barras=1, inicio_corte=idx[39])
+    assert res_bt is not None
+    assert np.isclose(res_bt["bh"].iloc[0], esperado_bh0, atol=1e-12)
+
+    cfg_bt_ev = ConfigBacktest(
+        estrategia="sma",
+        custo=custo,
+        slippage_base=1e-12,
+        caixa_rende_rf=False,
+        execucao="abertura",
+    )
+    res_bt_ev = Backtester.de_config(a, cfg_bt_ev)._rodar_ativo("PETR4.SA", min_barras=1, inicio_corte=idx[39])
+    assert res_bt_ev is not None
+    assert np.isclose(res_bt_ev["bh"].iloc[0], esperado_bh0, atol=1e-12)

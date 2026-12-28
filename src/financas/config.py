@@ -267,6 +267,11 @@ class ConfigWalkForward:
             self.passo = self.janela_teste
         else:
             self.passo = _validar_int_minimo(self.passo, "passo", 1)
+            if self.passo > self.janela_teste:
+                raise ValueError(
+                    f"`passo` ({self.passo}) não pode ser maior que `janela_teste` ({self.janela_teste}), "
+                    "pois criaria lacunas temporais sem cobertura na curva OOS."
+                )
 
         if not isinstance(self.criterio_selecao, str):
             raise ValueError(f"`criterio_selecao` deve ser um de: {CRITERIOS_WALKFORWARD_VALIDOS}")
