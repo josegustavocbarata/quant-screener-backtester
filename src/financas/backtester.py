@@ -826,6 +826,12 @@ class Backtester:
             mensagens.append(
                 "Ativos de moedas diferentes sem conversão: a CARTEIRA mistura moedas distintas."
             )
+        n_ativos_ir = len(self.resultados) if self.resultados else len(self.a.tickers)
+        if self.aliquota_ir > 0.0 and n_ativos_ir >= 2:
+            mensagens.append(
+                "IR na CARTEIRA: agrega o imposto simulado individualmente por ativo, "
+                "sem compensação cruzada de prejuízos entre ativos e com isenção mensal aplicada por ativo."
+            )
         ausentes: list[str] = []
         if self.aliquota_ir <= 0.0:
             ausentes.append("imposto de renda")
@@ -855,7 +861,15 @@ class Backtester:
         return mensagens
 
     def executar(self, min_barras: int = 20) -> pd.DataFrame:
-        """Executa o backtest para todos os ativos e para a carteira de peso igual."""
+        """Executa o backtest para todos os ativos e para a carteira de peso igual.
+
+        Observações
+        -----------
+        Quando ``aliquota_ir > 0`` em carteira multiativo, a coluna ``IR_Pago`` e os
+        retornos líquidos da linha ``CARTEIRA (peso igual)`` agregam o imposto simulado
+        individualmente por ativo, sem compensação cruzada de prejuízos entre ativos
+        distintos e com eventual isenção mensal (``isencao_mensal_ir``) aplicada por ativo.
+        """
         self.resultados = {}
         self.carteira = None
 

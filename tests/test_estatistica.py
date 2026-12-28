@@ -1,5 +1,7 @@
 """Testes unitários offline do módulo de estatística (Moving Block Bootstrap do Sharpe)."""
 
+import logging
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -59,9 +61,12 @@ def test_bootstrap_sharpe_tamanho_bloco_e_rf_series():
     assert np.isclose(res_auto["ic_sup"], res_esc["ic_sup"], atol=1e-12)
     assert np.isclose(res_auto["p_valor"], res_esc["p_valor"], atol=1e-12)
 
-    # Bloco maior que n é limitado ao tamanho da série
+    # Bloco maior ou igual a n é limitado a n - 1 e retorna IC/p-valor NaN (evita intervalo degenerado)
     res_grande = bootstrap_sharpe(ret.iloc[:10], rf=0.0, fator=52, n_amostras=50, tamanho_bloco=50, seed=42)
-    assert res_grande["tamanho_bloco"] == 10
+    assert res_grande["tamanho_bloco"] == 9
+    assert np.isnan(res_grande["ic_inf"])
+    assert np.isnan(res_grande["ic_sup"])
+    assert np.isnan(res_grande["p_valor"])
 
 
 def test_bootstrap_sharpe_casos_borda_e_validacao():
@@ -119,3 +124,120 @@ def test_bootstrap_sharpe_serie_constante_retorna_nan(retornos, rf):
     assert np.isnan(res["ic_inf"])
     assert np.isnan(res["ic_sup"])
     assert np.isnan(res["p_valor"])
+
+
+def test_bootstrap_sharpe_rf_none_nao_finito_e_sequencia_com_series():
+    """Achado #6: trata rf=None/não finito, rf sequência com pd.Series e rf Series com inf sem perder dados."""
+    idx = pd.date_range("2022-01-03", periods=80, freq="W-MON")
+    rng = np.random.default_rng(77)
+    ret = pd.Series(rng.normal(0.006, 0.018, len(idx)), index=idx)
+
+    ref_zero = bootstrap_sharpe(ret, rf=0.0, fator=52, n_amostras=300, seed=42)
+
+    # rf=None e escalares não finitos devem equivaler a rf=0.0 sem propagar NaN
+    for rf_invalido in (None, np.nan, np.inf, -np.inf):
+        res = bootstrap_sharpe(ret, rf=rf_invalido, fator=52, n_amostras=300, seed=42)
+        assert np.isfinite(res["sharpe_obs"])
+        assert np.isclose(res["sharpe_obs"], ref_zero["sharpe_obs"], atol=1e-12)
+        assert np.isclose(res["ic_inf"], ref_zero["ic_inf"], atol=1e-12)
+        assert np.isclose(res["ic_sup"], ref_zero["ic_sup"], atol=1e-12)
+        assert np.isclose(res["p_valor"], ref_zero["p_valor"], atol=1e-12)
+
+    # retornos como pd.Series + rf como ndarray/list/tuple de mesmo comprimento
+    rf_vals = np.linspace(0.0005, 0.0015, len(idx))
+    ref_series = bootstrap_sharpe(ret, rf=pd.Series(rf_vals, index=idx), fator=52, n_amostras=300, seed=42)
+    for rf_seq in (rf_vals, rf_vals.tolist(), tuple(rf_vals.tolist())):
+        res_seq = bootstrap_sharpe(ret, rf=rf_seq, fator=52, n_amostras=300, seed=42)
+        assert np.isclose(res_seq["sharpe_obs"], ref_series["sharpe_obs"], atol=1e-12)
+        assert np.isclose(res_seq["ic_inf"], ref_series["ic_inf"], atol=1e-12)
+        assert np.isclose(res_seq["ic_sup"], ref_series["ic_sup"], atol=1e-12)
+        assert np.isclose(res_seq["p_valor"], ref_series["p_valor"], atol=1e-12)
+
+    with pytest.raises(ValueError):
+        bootstrap_sharpe(ret, rf=rf_vals[:-1], fator=52, n_amostras=100, seed=42)
+
+    # rf como pd.Series com inf/-inf/nan não pode descartar observações válidas de retornos
+    rf_sujo = pd.Series(0.001, index=idx)
+    rf_sujo.iloc[5] = np.inf
+    rf_sujo.iloc[15] = -np.inf
+    rf_sujo.iloc[25] = np.nan
+
+    rf_limpo = pd.Series(0.001, index=idx)
+    rf_limpo.iloc[[5, 15, 25]] = 0.0
+
+    res_sujo = bootstrap_sharpe(ret, rf=rf_sujo, fator=52, n_amostras=300, seed=42)
+    res_limpo = bootstrap_sharpe(ret, rf=rf_limpo, fator=52, n_amostras=300, seed=42)
+    assert np.isclose(res_sujo["sharpe_obs"], res_limpo["sharpe_obs"], atol=1e-12)
+    assert np.isclose(res_sujo["ic_inf"], res_limpo["ic_inf"], atol=1e-12)
+    assert np.isclose(res_sujo["ic_sup"], res_limpo["ic_sup"], atol=1e-12)
+    assert np.isclose(res_sujo["p_valor"], res_limpo["p_valor"], atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"fator": np.nan},
+        {"fator": np.inf},
+        {"fator": -np.inf},
+        {"fator": -52},
+        {"fator": True},
+        {"n_amostras": 0},
+        {"n_amostras": -5},
+        {"n_amostras": 10.5},
+        {"n_amostras": True},
+        {"tamanho_bloco": 0},
+        {"tamanho_bloco": -2},
+        {"tamanho_bloco": 2.5},
+        {"tamanho_bloco": True},
+    ],
+)
+def test_bootstrap_sharpe_validacao_fator_e_inteiros(kwargs):
+    """Achado #6: fator não finito e n_amostras/tamanho_bloco não inteiros positivos lançam ValueError."""
+    ret = np.array([0.01, 0.02, -0.005, 0.015, 0.008])
+    with pytest.raises(ValueError):
+        bootstrap_sharpe(ret, **kwargs)
+
+
+def test_bootstrap_sharpe_bloco_degenerado_e_serie_curta_menor_que_3(caplog):
+    """Achado #11: tamanho_bloco >= n ou n < 3 avisa e retorna NaN em vez de IC degenerado e p_valor=0."""
+    ret = pd.Series([0.02, 0.01, 0.03, 0.015, 0.025, 0.005, 0.02, 0.01, 0.03, 0.02])
+
+    # tamanho_bloco == n e tamanho_bloco > n
+    for bloco in (len(ret), len(ret) + 5):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="financas.estatistica"):
+            res = bootstrap_sharpe(ret, rf=0.0, fator=52, n_amostras=200, tamanho_bloco=bloco, seed=42)
+        assert np.isfinite(res["sharpe_obs"])
+        assert res["tamanho_bloco"] == len(ret) - 1
+        assert np.isnan(res["ic_inf"])
+        assert np.isnan(res["ic_sup"])
+        assert np.isnan(res["p_valor"])
+        assert any(rec.levelno == logging.WARNING for rec in caplog.records)
+
+    # n == 2 (< 3)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="financas.estatistica"):
+        res_2 = bootstrap_sharpe(pd.Series([0.01, 0.03]), rf=0.0, fator=52, n_amostras=200, seed=42)
+    assert np.isfinite(res_2["sharpe_obs"])
+    assert res_2["tamanho_bloco"] == 1
+    assert np.isnan(res_2["ic_inf"])
+    assert np.isnan(res_2["ic_sup"])
+    assert np.isnan(res_2["p_valor"])
+    assert any(rec.levelno == logging.WARNING for rec in caplog.records)
+
+
+def test_bootstrap_sharpe_reamostras_em_caixa_std_zero_contam_como_sharpe_zero(caplog):
+    """Achado #11: reamostras 100% em caixa (média 0, std 0) entram como Sharpe 0.0 e disparam warning."""
+    # 57 barras em caixa (0.0) e apenas 3 barras positivas -> maioria das reamostras de bloco 10 fica 100% em caixa
+    ret = np.zeros(60, dtype=float)
+    ret[:3] = [0.02, 0.03, 0.01]
+
+    with caplog.at_level(logging.WARNING, logger="financas.estatistica"):
+        res = bootstrap_sharpe(ret, rf=0.0, fator=52, n_amostras=500, tamanho_bloco=10, seed=42)
+
+    assert np.isfinite(res["sharpe_obs"]) and res["sharpe_obs"] > 0.0
+    # Sem o descarte silencioso das janelas em caixa, ~70% das reamostras têm Sharpe 0.0
+    assert res["p_valor"] > 0.50
+    assert np.isclose(res["ic_inf"], 0.0, atol=1e-12)
+    assert res["ic_sup"] > 0.0
+    assert any(rec.levelno == logging.WARNING for rec in caplog.records)

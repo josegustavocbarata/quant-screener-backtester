@@ -1099,6 +1099,110 @@ def test_avisos_dinamicos_e_calmar_tolerancia_ruido():
     assert "sem spread/slippage" not in texto_ambos
 
 
+def test_premissa_ir_carteira_documentada_e_avisada(caplog):
+    """Achado #13: IR da CARTEIRA agrega imposto por ativo, sem compensação cruzada e com isenção por ativo."""
+    doc_executar = (Backtester.executar.__doc__ or "").lower()
+    assert "individualmente por ativo" in doc_executar
+    assert "compensação cruzada" in doc_executar
+    assert "isenção" in doc_executar
+
+    idx = pd.to_datetime(
+        [
+            "2025-01-02",
+            "2025-01-03",
+            "2025-01-06",  # inicio (pos=0)
+            "2025-01-07",  # sinal compra (close > 100)
+            "2025-01-08",  # compra na abertura a 100; fecha abaixo do anterior -> pos=0
+            "2025-01-09",  # AAA vende com prejuízo (-10%), BBB vende com lucro (+10%)
+            "2025-01-10",
+        ]
+    )
+    close_df = pd.DataFrame(
+        {
+            "AAA": [100.0, 100.0, 100.0, 110.0, 105.0, 90.0, 90.0],
+            "BBB": [100.0, 100.0, 100.0, 110.0, 105.0, 110.0, 110.0],
+        },
+        index=idx,
+    )
+    abert_df = pd.DataFrame(
+        {
+            "AAA": [100.0, 100.0, 100.0, 100.0, 100.0, 90.0, 90.0],
+            "BBB": [100.0, 100.0, 100.0, 100.0, 100.0, 110.0, 110.0],
+        },
+        index=idx,
+    )
+    a = AnalistaQuantitativo(["AAA", "BBB"], periodo="3y", intervalo="1d", moeda_base="USD")
+    a.moeda_efetiva = "USD"
+    a.mercado_de = {"AAA": "US", "BBB": "US"}
+    a.moeda_de = {"AAA": "USD", "BBB": "USD"}
+    a.escala_de = {"AAA": 1.0, "BBB": 1.0}
+    a.dados_precos = close_df
+    a.dados_abertura = abert_df
+    a.precos_nativos = close_df.copy()
+    a.abertura_nativa = abert_df.copy()
+    a.taxas_livres = pd.DataFrame(0.0, index=idx, columns=["AAA", "BBB"])
+    a.rsi_janela = 2
+
+    # 1) Multi-ativo com IR ativo: prejuízo em AAA (-10k) não compensa lucro em BBB (+10k -> IR 1.500)
+    bt_ir = Backtester(
+        a,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        capital_inicial=100_000.0,
+        aliquota_ir=0.15,
+        isencao_mensal_ir=0.0,
+    )
+    with caplog.at_level(logging.WARNING, logger="financas.backtester"):
+        df_ir = bt_ir.executar(min_barras=3)
+
+    assert np.isclose(df_ir.loc["AAA", "IR_Pago"], 0.0, atol=1e-9)
+    assert np.isclose(df_ir.loc["BBB", "IR_Pago"], 1_500.0, atol=1e-9)
+    assert np.isclose(df_ir.loc["CARTEIRA (peso igual)", "IR_Pago"], 1_500.0, atol=1e-9)
+
+    avisos_ir = " ".join(bt_ir.avisos()).lower()
+    assert "individualmente por ativo" in avisos_ir
+    assert "compensação cruzada" in avisos_ir
+    assert "isenção" in avisos_ir
+    assert any("compensação cruzada" in rec.message.lower() for rec in caplog.records)
+
+    # 2) Isenção mensal aplicada por ativo: cada venda <= 20k fica isenta mesmo somando > 20k na carteira
+    bt_isento = Backtester(
+        a,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        capital_inicial=15_000.0,
+        aliquota_ir=0.15,
+        isencao_mensal_ir=20_000.0,
+    )
+    df_isento = bt_isento.executar(min_barras=3)
+    assert np.isclose(df_isento.loc["AAA", "IR_Pago"], 0.0, atol=1e-9)
+    assert np.isclose(df_isento.loc["BBB", "IR_Pago"], 0.0, atol=1e-9)
+    assert np.isclose(df_isento.loc["CARTEIRA (peso igual)", "IR_Pago"], 0.0, atol=1e-9)
+
+    # 3) Sem IR (aliquota_ir=0) ou com ativo único, o aviso específico de IR da CARTEIRA não é emitido
+    bt_sem_ir = Backtester(
+        a, estrategia="sma", custo=0.0, sma_curta=1, sma_longa=2, caixa_rende_rf=False, aliquota_ir=0.0
+    )
+    bt_sem_ir.executar(min_barras=3)
+    assert "compensação cruzada" not in " ".join(bt_sem_ir.avisos()).lower()
+
+    a_unico = _analista_sintetico(close_df["BBB"], abert_df["BBB"], ticker="BBB", intervalo="1d")
+    a_unico.rsi_janela = 2
+    bt_unico = Backtester(
+        a_unico, estrategia="sma", custo=0.0, sma_curta=1, sma_longa=2, caixa_rende_rf=False, aliquota_ir=0.15
+    )
+    bt_unico.executar(min_barras=3)
+    assert "compensação cruzada" not in " ".join(bt_unico.avisos()).lower()
+
+
 @pytest.mark.network
 def test_integracao_rede_yahoo_smoke():
     a = AnalistaQuantitativo(["AAPL"], periodo="1y", intervalo="1wk", moeda_base="USD")
