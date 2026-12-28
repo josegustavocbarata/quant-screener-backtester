@@ -4,15 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "financas"
-version = "4.0.0"
+version = "4.2.0"
 description = "Screener quantitativo multi-mercado e motor de backtest (SMA, RSI e SMA+RSI)."
 readme = "README.md"
 license = { file = "LICENSE" }
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.24",
     "pandas>=2.0",
     "plotly>=5.18",
+    "pyarrow>=14.0",
+    "pyyaml>=6.0",
     "requests>=2.31",
     "urllib3>=2.0",
     "yfinance>=0.2.40",
@@ -20,11 +22,12 @@ dependencies = [
 
 [project.optional-dependencies]
 yaml = ["pyyaml>=6.0"]
+notebook = ["nbformat>=4.2"]
 dev = [
+    "nbformat>=4.2",
     "nbstripout>=0.7",
     "pre-commit>=3.6",
     "pytest>=8.0",
-    "pyyaml>=6.0",
     "ruff>=0.4",
 ]
 
@@ -39,7 +42,7 @@ markers = [
 
 [tool.ruff]
 line-length = 120
-target-version = "py310"
+target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W"]

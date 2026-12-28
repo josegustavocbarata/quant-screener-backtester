@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Iterable
 
 import pandas as pd
 
-from financas.dados import baixar_precos_yahoo, extrair_campo, tornar_naive
+from financas.dados import baixar_precos_yahoo, descartar_barra_em_aberto, extrair_campo, tornar_naive
 from financas.mercados import PARES_USD
 
 logger = logging.getLogger(__name__)
@@ -17,6 +18,8 @@ def baixar_cambios(
     moedas: Iterable[str],
     periodo: str = "3y",
     intervalo: str = "1wk",
+    *,
+    agora_utc: datetime | None = None,
 ) -> tuple[dict[str, pd.Series], dict[str, pd.Series], list[str]]:
     """Baixa USD por 1 unidade de cada moeda pedida (fechamento e abertura).
 
@@ -36,19 +39,24 @@ def baixar_cambios(
             brutos = baixar_precos_yahoo(simbolos, period=periodo, interval=intervalo)
             fecho = tornar_naive(extrair_campo(brutos, "Close", simbolos))
             abert = tornar_naive(extrair_campo(brutos, "Open", simbolos))
+            fecho = descartar_barra_em_aberto(fecho, intervalo=intervalo, agora_utc=agora_utc)
+            abert = descartar_barra_em_aberto(abert, intervalo=intervalo, agora_utc=agora_utc)
         except Exception as exc:
             logger.warning("Erro ao baixar pares de câmbio %s: %s", simbolos, exc)
             fecho, abert = pd.DataFrame(), pd.DataFrame()
 
         for m, (simbolo, invertido) in pares.items():
-            if simbolo not in fecho.columns or fecho[simbolo].dropna().empty:
+            if simbolo not in fecho.columns:
                 falhas.append(m)
                 continue
-            c = fecho[simbolo].dropna()
+            c = fecho[simbolo].where(lambda x: x > 0).dropna()
+            if c.empty:
+                falhas.append(m)
+                continue
             a = abert[simbolo].reindex(c.index) if simbolo in abert.columns else c.copy()
             a = a.where(a > 0).fillna(c.shift(1)).fillna(c)
-            usd_c[m] = 1 / c if invertido else c
-            usd_a[m] = 1 / a if invertido else a
+            usd_c[m] = 1.0 / c if invertido else c
+            usd_a[m] = 1.0 / a if invertido else a
 
     return usd_c, usd_a, falhas
 
@@ -64,8 +72,17 @@ def fator_cambio(
     def usd(m: str) -> pd.Series:
         if m == "USD":
             return pd.Series(1.0, index=indice)
-        s = usd_por[m]
-        return s.reindex(s.index.union(indice)).ffill().bfill().reindex(indice)
+        s = usd_por[m].where(lambda x: x > 0).dropna()
+        if not s.empty and len(indice) > 0 and s.index.min() > indice.min():
+            logger.warning(
+                "Série cambial de %s inicia em %s, após o início do índice (%s); "
+                "aplicando bfill limitado a 5 barras para evitar look-ahead cambial.",
+                m,
+                s.index.min(),
+                indice.min(),
+            )
+        uniao = s.index.union(indice).sort_values()
+        return s.reindex(uniao).ffill().bfill(limit=5).reindex(indice)
 
     return usd(origem) / usd(base)
 
