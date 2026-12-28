@@ -13,6 +13,8 @@ Screener quantitativo multi-mercado e motor de backtest em Python para ações b
 ```bash
 git clone https://github.com/josegustavocbarata/quant-screener-backtester.git
 cd quant-screener-backtester
+pip install .          # instalação padrão
+# ou, para desenvolvimento e testes:
 pip install -e ".[dev]"
 ```
 
@@ -33,7 +35,7 @@ graficos.gerar_dashboard(analista, exibir=True)
 ## Estrutura do Repositório
 
 ```text
-projeto_financas/
+quant-screener-backtester/
 ├── src/financas/
 │   ├── mercados.py     # Tabelas de mercados, sufixos, pares USD e fontes de RF
 │   ├── config.py       # Dataclasses validadas (ConfigAnalise, ConfigBacktest, ConfigWalkForward), YAML e logging
@@ -99,4 +101,4 @@ pytest -v -m "not network"
 
 ## Limitações
 
-Consulte [docs/LIMITATIONS.md](docs/LIMITATIONS.md) para detalhes sobre viés de sobrevivência, limites do Yahoo Finance, aproximação cambial, ausência de impostos/slippage e escopo *long-only*.
+Consulte [docs/LIMITATIONS.md](docs/LIMITATIONS.md) para detalhes sobre viés de sobrevivência, limites do Yahoo Finance, aproximação cambial, premissas simplificadas de custos/slippage/IR e escopo *long-only*.

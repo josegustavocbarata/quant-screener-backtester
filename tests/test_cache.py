@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -595,3 +597,128 @@ def test_cache_io_remover_oserror_ttl_nan_agora_naive_e_ttl_zero(monkeypatch, tm
     assert cache_zero.salvar(k1, df, parametros={"tickers": ["AAPL"]}) is False
     assert not cache_zero_dir.exists()
     assert cache_zero.carregar(k1) is None
+
+
+def test_idade_negativa_criado_em_no_futuro_expira_entrada(tmp_path, caplog):
+    """Lote C: timestamp criado_em no futuro (idade negativa) deve expirar a entrada do cache."""
+    cache = CacheDados(cache_dir=tmp_path / "future_cache", ttl_horas=24.0)
+    idx = pd.date_range("2025-01-06", periods=4, freq="W-MON")
+    df = pd.DataFrame({"AAPL": [100.0, 101.0, 102.0, 103.0]}, index=idx)
+    chave = gerar_chave_cache(tickers=["AAPL"], periodo="1y", intervalo="1wk", moeda_base="USD", tipo_serie="precos")
+
+    agora = datetime(2025, 1, 10, 12, 0, 0, tzinfo=timezone.utc)
+    futuro = agora + timedelta(minutes=10)
+    assert cache.salvar(chave, df, parametros={"tickers": ["AAPL"]}, criado_em=futuro) is True
+
+    with caplog.at_level(logging.WARNING, logger="financas.cache"):
+        assert cache.carregar(chave, ttl_horas=24.0, agora=agora) is None
+    assert any("futuro" in r.message.lower() or "negativa" in r.message.lower() for r in caplog.records)
+
+    # Entrada continua íntegra se o relógio alcançar o timestamp gravado dentro do TTL
+    lido = cache.carregar(chave, ttl_horas=24.0, agora=futuro + timedelta(minutes=1))
+    assert lido is not None
+    pd.testing.assert_frame_equal(lido, df, check_freq=False)
+
+
+def test_falha_os_replace_windows_nao_apaga_entrada_valida_e_retry_transitorio(monkeypatch, tmp_path, caplog):
+    """Lote C: falha de os.replace no Windows não destrói cache válido e retry recupera falha transitória."""
+    cache_dir = tmp_path / "win_replace_cache"
+    cache = CacheDados(cache_dir=cache_dir, ttl_horas=24.0)
+    idx = pd.date_range("2025-01-06", periods=4, freq="W-MON")
+    df_v1 = pd.DataFrame({"AAPL": [100.0, 101.0, 102.0, 103.0]}, index=idx)
+    df_v2 = pd.DataFrame({"AAPL": [200.0, 201.0, 202.0, 203.0]}, index=idx)
+    chave = gerar_chave_cache(tickers=["AAPL"], periodo="1y", intervalo="1wk", moeda_base="USD", tipo_serie="precos")
+
+    assert cache.salvar(chave, df_v1, parametros={"tickers": ["AAPL"]}) is True
+    parquet_path, meta_path = cache.caminhos(chave)
+
+    # 1) Falha persistente de PermissionError em os.replace (arquivo bloqueado por leitor concorrente)
+    replace_real = os.replace
+
+    def _replace_bloqueado(src, dst):
+        raise PermissionError("[WinError 5] Acesso negado durante os.replace")
+
+    monkeypatch.setattr(os, "replace", _replace_bloqueado)
+    with caplog.at_level(logging.WARNING, logger="financas.cache"):
+        assert cache.salvar(chave, df_v2, parametros={"tickers": ["AAPL"]}) is False
+
+    # Entrada anterior deve permanecer intacta e nenhum arquivo .tmp deve restar
+    assert parquet_path.exists()
+    assert meta_path.exists()
+    assert list(cache_dir.glob("*.tmp")) == []
+
+    monkeypatch.setattr(os, "replace", replace_real)
+    lido_v1 = cache.carregar(chave)
+    assert lido_v1 is not None
+    pd.testing.assert_frame_equal(lido_v1, df_v1, check_freq=False)
+
+    # 2) Falha transitória (falha 1 vez em os.replace e depois sucede): retry conclui atualização
+    tentativas = {"n": 0}
+
+    def _replace_transitorio(src, dst):
+        tentativas["n"] += 1
+        if tentativas["n"] == 1:
+            raise PermissionError("[WinError 5] Bloqueio transitório")
+        return replace_real(src, dst)
+
+    monkeypatch.setattr(os, "replace", _replace_transitorio)
+    assert cache.salvar(chave, df_v2, parametros={"tickers": ["AAPL"]}) is True
+    assert tentativas["n"] >= 2
+
+    monkeypatch.setattr(os, "replace", replace_real)
+    lido_v2 = cache.carregar(chave)
+    assert lido_v2 is not None
+    pd.testing.assert_frame_equal(lido_v2, df_v2, check_freq=False)
+
+
+def test_leitura_concorrente_metadados_ou_parquet_nao_apaga_entrada_valida(monkeypatch, tmp_path, caplog):
+    """Lote C: erro transitório de leitura concorrente (PermissionError/incompleto) não apaga cache válido."""
+    cache_dir = tmp_path / "concurrent_read_cache"
+    cache = CacheDados(cache_dir=cache_dir, ttl_horas=24.0)
+    idx = pd.date_range("2025-01-06", periods=4, freq="W-MON")
+    df = pd.DataFrame({"AAPL": [100.0, 101.0, 102.0, 103.0]}, index=idx)
+    chave = gerar_chave_cache(tickers=["AAPL"], periodo="1y", intervalo="1wk", moeda_base="USD", tipo_serie="precos")
+
+    assert cache.salvar(chave, df, parametros={"tickers": ["AAPL"]}) is True
+    parquet_path, meta_path = cache.caminhos(chave)
+
+    # 1) PermissionError ao ler .meta.json concorrentemente -> retorna None sem apagar arquivos
+    read_text_real = Path.read_text
+
+    def _read_text_bloqueado(self, *args, **kwargs):
+        if self == meta_path:
+            raise PermissionError("[WinError 32] Arquivo usado por outro processo")
+        return read_text_real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _read_text_bloqueado)
+    with caplog.at_level(logging.WARNING, logger="financas.cache"):
+        assert cache.carregar(chave) is None
+    assert parquet_path.exists() and meta_path.exists()
+
+    monkeypatch.setattr(Path, "read_text", read_text_real)
+    assert cache.carregar(chave) is not None
+
+    # 2) PermissionError ao ler .parquet concorrentemente -> retorna None sem apagar arquivos
+    read_parquet_real = pd.read_parquet
+
+    def _read_parquet_bloqueado(path, *args, **kwargs):
+        raise PermissionError("[WinError 32] Parquet bloqueado por escritor concorrente")
+
+    monkeypatch.setattr(pd, "read_parquet", _read_parquet_bloqueado)
+    with caplog.at_level(logging.WARNING, logger="financas.cache"):
+        assert cache.carregar(chave) is None
+    assert parquet_path.exists() and meta_path.exists()
+
+    monkeypatch.setattr(pd, "read_parquet", read_parquet_real)
+    lido = cache.carregar(chave)
+    assert lido is not None
+    pd.testing.assert_frame_equal(lido, df, check_freq=False)
+
+    # 3) Janela intermediária de escrita concorrente (parquet presente, meta ainda não promovido): não apaga parquet
+    meta_backup = meta_path.read_text(encoding="utf-8")
+    meta_path.unlink()
+    with caplog.at_level(logging.WARNING, logger="financas.cache"):
+        assert cache.carregar(chave) is None
+    assert parquet_path.exists()
+    meta_path.write_text(meta_backup, encoding="utf-8")
+    assert cache.carregar(chave) is not None

@@ -1,11 +1,14 @@
 """Testes unitários offline do módulo de estatística (Moving Block Bootstrap do Sharpe)."""
 
 import logging
+from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
 import pytest
 
+from financas.analista import AnalistaQuantitativo
+from financas.backtester import Backtester
 from financas.estatistica import bootstrap_sharpe
 
 
@@ -330,3 +333,122 @@ def test_bootstrap_sharpe_avisa_indice_disjunto_e_nans_intercalados(caplog):
         res_nan = bootstrap_sharpe(ret_nan, rf=0.0, fator=52, n_amostras=200, seed=42)
     assert np.isfinite(res_nan["sharpe_obs"])
     assert any("nan" in rec.message.lower() or "intercalad" in rec.message.lower() for rec in caplog.records)
+
+
+class _SequenciaCustom(Sequence):
+    """Implementação mínima de collections.abc.Sequence para testes de compatibilidade genérica."""
+
+    def __init__(self, dados):
+        self._dados = list(dados)
+
+    def __getitem__(self, idx):
+        return self._dados[idx]
+
+    def __len__(self) -> int:
+        return len(self._dados)
+
+
+@pytest.mark.parametrize("fator", [12, 52, 252])
+def test_bootstrap_sharpe_obs_contra_formula_fechada(fator):
+    """Valida sharpe_obs contra a fórmula analítica fechada para rf escalar e série."""
+    idx = pd.date_range("2023-01-02", periods=60, freq="W-MON")
+    rng = np.random.default_rng(1234)
+    ret = pd.Series(rng.normal(0.007, 0.019, len(idx)), index=idx)
+    rf_serie = pd.Series(np.linspace(0.0004, 0.0016, len(idx)), index=idx)
+
+    for rf_in, rf_vals in ((0.0, 0.0), (0.0012, 0.0012), (rf_serie, rf_serie.to_numpy())):
+        excesso = ret.to_numpy() - rf_vals
+        esperado = float(np.mean(excesso) / np.std(excesso, ddof=1) * np.sqrt(fator))
+        res = bootstrap_sharpe(ret, rf=rf_in, fator=fator, n_amostras=200, seed=42)
+        assert np.isclose(res["sharpe_obs"], esperado, atol=1e-12)
+
+
+def test_bootstrap_sharpe_caixa_rende_rf_false_com_rf_positivo():
+    """Integra Backtester(caixa_rende_rf=False) com rf > 0 e verifica excesso negativo em caixa."""
+    idx = pd.date_range("2022-01-03", periods=80, freq="W-MON")
+    # Série cai forte no início (fica em caixa) e depois oscila subindo
+    precos = np.concatenate(
+        [
+            np.linspace(120.0, 80.0, 45),
+            80.0 * np.exp(0.012 * np.arange(35) + 0.05 * np.sin(np.arange(35) / 2.0)),
+        ]
+    )
+    close = pd.Series(precos, index=idx)
+    rf_pos = pd.Series(0.0025, index=idx)
+
+    a = AnalistaQuantitativo(["AAA"], periodo="2y", intervalo="1wk", moeda_base="USD")
+    a.rsi_janela = 6
+    a.moeda_efetiva = "USD"
+    a.mercado_de = {"AAA": "US"}
+    a.moeda_de = {"AAA": "USD"}
+    a.escala_de = {"AAA": 1.0}
+    a.dados_precos = pd.DataFrame({"AAA": close}, index=idx)
+    a.dados_abertura = pd.DataFrame({"AAA": close}, index=idx)
+    a.precos_nativos = a.dados_precos.copy()
+    a.abertura_nativa = a.dados_abertura.copy()
+    a.taxas_livres = pd.DataFrame({"AAA": rf_pos}, index=idx)
+
+    bt = Backtester(a, estrategia="sma", sma_curta=3, sma_longa=10, custo=0.0, caixa_rende_rf=False)
+    bt.executar()
+    ret_est = bt.resultados["AAA"]["estrategia"]
+    assert (bt.resultados["AAA"]["rf"] == 0.0).all()
+    assert (ret_est == 0.0).sum() >= 10
+
+    # 1) avaliar_significancia() respeita rf=0 armazenado quando caixa_rende_rf=False
+    sig_bt = bt.avaliar_significancia(n_amostras=250, seed=42)
+    excesso_zero = ret_est.to_numpy()
+    sh_zero_esp = float(np.mean(excesso_zero) / np.std(excesso_zero, ddof=1) * np.sqrt(a.fator))
+    assert np.isclose(sig_bt.loc["AAA", "Sharpe_Obs"], sh_zero_esp, atol=1e-12)
+
+    # 2) Avaliando a mesma série (caixa=0) contra rf > 0: excesso nas barras em caixa é -rf < 0
+    rf_alinhado = rf_pos.reindex(ret_est.index)
+    bs_rf_pos = bootstrap_sharpe(ret_est, rf=rf_alinhado, fator=a.fator, n_amostras=250, seed=42)
+    excesso_pos = (ret_est - rf_alinhado).to_numpy()
+    sh_pos_esp = float(np.mean(excesso_pos) / np.std(excesso_pos, ddof=1) * np.sqrt(a.fator))
+    assert np.isclose(bs_rf_pos["sharpe_obs"], sh_pos_esp, atol=1e-12)
+    assert bs_rf_pos["sharpe_obs"] < sig_bt.loc["AAA", "Sharpe_Obs"]
+
+
+def test_bootstrap_sharpe_sequence_generica_indice_desalinhado_rf_bool_e_retornos_2d():
+    """Cobre Sequence customizada, índice parcialmente desalinhado, rf booleano e retornos 2D."""
+    idx = pd.date_range("2023-01-02", periods=50, freq="W-MON")
+    rng = np.random.default_rng(505)
+    ret = pd.Series(rng.normal(0.008, 0.017, len(idx)), index=idx)
+
+    # 1) Sequence genérica (subclasse customizada de collections.abc.Sequence)
+    rf_vals = np.linspace(0.0002, 0.0012, len(idx))
+    rf_custom = _SequenciaCustom(rf_vals.tolist())
+    ref = bootstrap_sharpe(ret, rf=rf_vals, fator=52, n_amostras=200, seed=42)
+    assert bootstrap_sharpe(ret, rf=rf_custom, fator=52, n_amostras=200, seed=42) == ref
+    assert bootstrap_sharpe(ret.to_numpy(), rf=rf_custom, fator=52, n_amostras=200, seed=42) == ref
+
+    # Sequence genérica contendo bool ou com comprimento incorreto deve ser rejeitada
+    with pytest.raises(ValueError):
+        bootstrap_sharpe(ret, rf=_SequenciaCustom([True] * len(idx)), fator=52, n_amostras=100, seed=42)
+    with pytest.raises(ValueError):
+        bootstrap_sharpe(ret, rf=_SequenciaCustom(rf_vals[:-2].tolist()), fator=52, n_amostras=100, seed=42)
+
+    # 2) Índice parcialmente desalinhado: ordem embaralhada + datas extras + datas faltantes (-> 0.0)
+    idx_comuns = idx[10:]
+    idx_extras = pd.date_range("2026-01-05", periods=5, freq="W-MON")
+    rf_desalinhado = pd.Series(
+        np.linspace(0.001, 0.003, len(idx_comuns) + len(idx_extras)),
+        index=idx_comuns.append(idx_extras),
+    ).iloc[::-1]  # ordem invertida para provar alinhamento por rótulo, não por posição
+
+    rf_esperado = rf_desalinhado.reindex(idx).fillna(0.0)
+    excesso_esp = (ret - rf_esperado).to_numpy()
+    sh_esp = float(np.mean(excesso_esp) / np.std(excesso_esp, ddof=1) * np.sqrt(52))
+
+    res_desal = bootstrap_sharpe(ret, rf=rf_desalinhado, fator=52, n_amostras=200, seed=42)
+    res_esp = bootstrap_sharpe(ret, rf=rf_esperado, fator=52, n_amostras=200, seed=42)
+    assert np.isclose(res_desal["sharpe_obs"], sh_esp, atol=1e-12)
+    assert res_desal == res_esp
+
+    # 3) rf booleano em pd.Index e retornos 2D (lista de listas e ndarray 2D)
+    with pytest.raises(ValueError):
+        bootstrap_sharpe(ret, rf=pd.Index([False] * len(idx)), fator=52, n_amostras=100, seed=42)
+    with pytest.raises(ValueError):
+        bootstrap_sharpe([[0.01, 0.02], [0.03, -0.01], [0.02, 0.01]], rf=0.0, fator=52, n_amostras=100, seed=42)
+    with pytest.raises(ValueError):
+        bootstrap_sharpe(np.ones((20, 1)), rf=0.0, fator=52, n_amostras=100, seed=42)

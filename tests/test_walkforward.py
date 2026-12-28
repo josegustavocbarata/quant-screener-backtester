@@ -22,7 +22,11 @@ from financas import (
     bootstrap_sharpe,
     gerar_janelas_walkforward,
 )
-from financas.walkforward import _calcular_estabilidade_parametros, _calcular_wfe
+from financas.walkforward import (
+    _calcular_estabilidade_parametros,
+    _calcular_wfe,
+    _eh_melhor_candidato,
+)
 
 
 def _analista_sintetico(
@@ -94,9 +98,12 @@ def test_api_publica_exporta_walkforward_e_preserva_retrocompatibilidade():
         "diagnosticar_fontes",
         "gerar_chave_cache",
         "gerar_janelas_walkforward",
+        "graficos",
         "listar_mercados",
     }
     assert esperados.issubset(set(financas.__all__))
+    assert hasattr(financas, "graficos")
+    assert financas.__version__ == "4.2.0"
 
 
 def test_config_walkforward_defaults_e_normalizacao():
@@ -618,24 +625,18 @@ def test_passo_menor_que_janela_teste_emite_aviso_e_preserva_indice_unico(caplog
 
 
 def test_walkforward_com_motor_eventos_stops_e_ir():
-    """Garante compatibilidade do motor bar-a-bar (stops, slippage, IR) no walk-forward."""
+    """Garante compatibilidade e impacto numérico real de stops, slippage e IR no walk-forward."""
     close, open_s = _serie_oscilatoria(n=130, seed=55)
+    # Adiciona deriva de alta moderada para gerar trades lucrativos tributáveis além dos recuos com stop
+    fator_alta = pd.Series(np.exp(0.005 * np.arange(len(close))), index=close.index)
+    close = close * fator_alta
+    open_s = open_s * fator_alta
     high = np.maximum(close, open_s) * 1.03
     low = np.minimum(close, open_s) * 0.97
     vol = pd.Series(5_000_000.0, index=close.index)
     a = _analista_sintetico(close, open_s, maxima=high, minima=low, volume=vol)
     a.rsi_janela = 7
 
-    cfg_bt = ConfigBacktest(
-        estrategia="sma",
-        custo=0.001,
-        stop_loss=0.08,
-        trailing_stop=0.10,
-        slippage_base=0.0005,
-        impacto_volume=0.05,
-        aliquota_ir=0.15,
-        caixa_rende_rf=False,
-    )
     cfg_wf = ConfigWalkForward(
         modo="anchored",
         janela_treino=50,
@@ -645,10 +646,91 @@ def test_walkforward_com_motor_eventos_stops_e_ir():
         min_trades_treino=1,
         n_amostras_bootstrap=100,
     )
-    res = ValidadorWalkForward.de_config(a, cfg_bt, cfg_wf).executar_ativo("TEST")
-    assert len(res.folds) == 4
-    assert len(res.retornos_oos) == 80
-    assert np.isfinite(res.curva_patrimonio_oos.iloc[-1])
+    cfg_base = ConfigBacktest(
+        estrategia="sma",
+        custo=0.001,
+        caixa_rende_rf=False,
+    )
+    cfg_slip = ConfigBacktest(
+        estrategia="sma",
+        custo=0.001,
+        slippage_base=0.002,
+        impacto_volume=0.05,
+        caixa_rende_rf=False,
+    )
+    cfg_full = ConfigBacktest(
+        estrategia="sma",
+        custo=0.001,
+        stop_loss=0.06,
+        trailing_stop=0.08,
+        slippage_base=0.002,
+        impacto_volume=0.05,
+        aliquota_ir=0.15,
+        caixa_rende_rf=False,
+    )
+
+    res_base = ValidadorWalkForward.de_config(a, cfg_base, cfg_wf).executar_ativo("TEST")
+    res_slip = ValidadorWalkForward.de_config(a, cfg_slip, cfg_wf).executar_ativo("TEST")
+    res_full = ValidadorWalkForward.de_config(a, cfg_full, cfg_wf).executar_ativo("TEST")
+
+    assert len(res_full.folds) == 4
+    assert len(res_full.retornos_oos) == 80
+    assert res_full.metricas_oos["folds_validos"] > 0
+    assert res_full.metricas_oos["trades_total"] > 0
+    assert int(res_full.folds["trades_oos"].sum()) > 0
+    assert np.isfinite(res_full.curva_patrimonio_oos.iloc[-1])
+    assert res_full.curva_patrimonio_oos.iloc[-1] > 0.0
+
+    # Stops e IR devem de fato atuar no cenário completo
+    assert res_full.metricas_oos["stops_total"] > 0
+    assert res_full.metricas_oos["ir_pago"] > 0.0
+
+    # Slippage positivo altera a curva OOS e reduz o retorno final frente ao baseline com mesma grade fixa
+    cfg_wf_fixa = ConfigWalkForward(
+        modo="anchored",
+        janela_treino=50,
+        janela_teste=20,
+        grade_parametros={"sma_curta": [4], "sma_longa": [14]},
+        criterio_selecao="retorno_total",
+        min_trades_treino=1,
+        n_amostras_bootstrap=50,
+    )
+    res_fix_base = ValidadorWalkForward.de_config(a, cfg_base, cfg_wf_fixa).executar_ativo("TEST")
+    res_fix_slip = ValidadorWalkForward.de_config(a, cfg_slip, cfg_wf_fixa).executar_ativo("TEST")
+    res_fix_stops_sem_ir = ValidadorWalkForward.de_config(
+        a,
+        ConfigBacktest(
+            estrategia="sma",
+            custo=0.001,
+            stop_loss=0.06,
+            trailing_stop=0.08,
+            aliquota_ir=0.0,
+            caixa_rende_rf=False,
+        ),
+        cfg_wf_fixa,
+    ).executar_ativo("TEST")
+    res_fix_stops_com_ir = ValidadorWalkForward.de_config(
+        a,
+        ConfigBacktest(
+            estrategia="sma",
+            custo=0.001,
+            stop_loss=0.06,
+            trailing_stop=0.08,
+            aliquota_ir=0.15,
+            caixa_rende_rf=False,
+        ),
+        cfg_wf_fixa,
+    ).executar_ativo("TEST")
+    assert res_fix_slip.curva_patrimonio_oos.iloc[-1] < res_fix_base.curva_patrimonio_oos.iloc[-1]
+    assert res_fix_stops_sem_ir.metricas_oos["stops_total"] > 0
+    assert not np.allclose(
+        res_fix_base.retornos_oos.to_numpy(),
+        res_fix_stops_sem_ir.retornos_oos.to_numpy(),
+    )
+    assert res_fix_stops_com_ir.metricas_oos["ir_pago"] > 0.0
+    assert res_fix_stops_com_ir.curva_patrimonio_oos.iloc[-1] < res_fix_stops_sem_ir.curva_patrimonio_oos.iloc[-1]
+    assert not np.allclose(res_base.retornos_oos.to_numpy(), res_slip.retornos_oos.to_numpy())
+    assert not np.allclose(res_base.retornos_oos.to_numpy(), res_full.retornos_oos.to_numpy())
 
 
 # ------------------------------------------------------------------
@@ -663,11 +745,11 @@ def test_walkforward_multiativo_calendarios_distintos_b3_e_eua():
     close_br.index = idx
     open_br.index = idx
 
-    # Simula feriados distintos: US fechado em alguns dias, B3 fechada em outros
+    # Simula calendários assimétricos (feriados distintos entre EUA e B3)
     close_us.iloc[[15, 45, 75, 105]] = np.nan
     open_us.iloc[[15, 45, 75, 105]] = np.nan
-    close_br.iloc[[20, 50, 80, 110]] = np.nan
-    open_br.iloc[[20, 50, 80, 110]] = np.nan
+    close_br.iloc[[20, 50, 80, 95, 110, 120]] = np.nan
+    open_br.iloc[[20, 50, 80, 95, 110, 120]] = np.nan
 
     a = AnalistaQuantitativo(["AAPL", "PETR4.SA"], periodo="5y", intervalo="1wk", moeda_base="USD")
     a.rsi_janela = 7
@@ -679,9 +761,9 @@ def test_walkforward_multiativo_calendarios_distintos_b3_e_eua():
     a.dados_abertura = pd.DataFrame({"AAPL": open_us, "PETR4.SA": open_br}, index=idx)
     a.precos_nativos = a.dados_precos.copy()
     a.abertura_nativa = a.dados_abertura.copy()
-    a.taxas_livres = pd.DataFrame({"AAPL": 0.0, "PETR4.SA": 0.0}, index=idx)
+    a.taxas_livres = pd.DataFrame({"AAPL": 0.0008, "PETR4.SA": 0.0020}, index=idx)
 
-    cfg_bt = ConfigBacktest(estrategia="sma", custo=0.001, caixa_rende_rf=False)
+    cfg_bt = ConfigBacktest(estrategia="sma", custo=0.001, caixa_rende_rf=True)
     cfg_wf = ConfigWalkForward(
         modo="rolling",
         janela_treino=50,
@@ -695,16 +777,56 @@ def test_walkforward_multiativo_calendarios_distintos_b3_e_eua():
     wf = ValidadorWalkForward.de_config(a, cfg_bt, cfg_wf)
     resumo = wf.executar()
 
-    assert "AAPL" in resumo.index
-    assert "PETR4.SA" in resumo.index
+    for t in ("AAPL", "PETR4.SA"):
+        assert t in resumo.index
+        res_t = wf.resultados[t]
+        assert res_t.metricas_oos["folds_validos"] > 0
+        assert res_t.metricas_oos["trades_total"] > 0
+        assert int(res_t.folds["trades_oos"].sum()) > 0
+        assert (res_t.rf_oos > 0.0).all()
+
     assert "CARTEIRA (peso igual)" in resumo.index
     assert wf.carteira_oos is not None
-    assert wf.carteira_oos["retornos"].index.is_monotonic_increasing
-    assert not wf.carteira_oos["retornos"].index.has_duplicates
-    assert np.isfinite(wf.carteira_oos["curva_patrimonio"].iloc[-1])
+    ret_cart = wf.carteira_oos["retornos"]
+    curva_cart = wf.carteira_oos["curva_patrimonio"]
+    rf_cart = wf.carteira_oos["rf"]
+
+    assert ret_cart.index.is_monotonic_increasing
+    assert not ret_cart.index.has_duplicates
+    assert (rf_cart > 0.0).all()
+
+    # Validação numérica exata da composição da carteira sobre a interseção comum [inicio_comum, fim_comum]
+    r_us = wf.resultados["AAPL"]
+    r_br = wf.resultados["PETR4.SA"]
+    inicio_comum = max(r_us.retornos_oos.index[0], r_br.retornos_oos.index[0])
+    fim_comum = min(r_us.retornos_oos.index[-1], r_br.retornos_oos.index[-1])
+    assert ret_cart.index[0] >= inicio_comum
+    assert ret_cart.index[-1] <= fim_comum
+
+    s_us = r_us.retornos_oos.loc[(r_us.retornos_oos.index >= inicio_comum) & (r_us.retornos_oos.index <= fim_comum)]
+    s_br = r_br.retornos_oos.loc[(r_br.retornos_oos.index >= inicio_comum) & (r_br.retornos_oos.index <= fim_comum)]
+    eq_df = pd.concat(
+        {"AAPL": (1.0 + s_us).cumprod(), "PETR4.SA": (1.0 + s_br).cumprod()},
+        axis=1,
+        sort=True,
+    ).ffill().fillna(1.0)
+    curva_esperada = eq_df.mean(axis=1)
+    pd.testing.assert_series_equal(curva_cart, curva_esperada, atol=1e-12)
+
+    ret_esperado = curva_esperada.pct_change().fillna(0.0)
+    ret_esperado.iloc[0] = float(curva_esperada.iloc[0] - 1.0)
+    pd.testing.assert_series_equal(ret_cart, ret_esperado, atol=1e-12)
+    assert np.isclose(
+        resumo.loc["CARTEIRA (peso igual)", "Retorno_OOS_%"],
+        (curva_esperada.iloc[-1] - 1.0) * 100.0,
+        atol=1e-10,
+    )
 
     df_sig = wf.avaliar_significancia(n_amostras=100, seed=42)
     assert "CARTEIRA (peso igual)" in df_sig.index
+    assert np.isfinite(df_sig.loc["CARTEIRA (peso igual)", "Sharpe_Obs"])
+    assert df_sig.loc["CARTEIRA (peso igual)", "IC_Inf"] <= df_sig.loc["CARTEIRA (peso igual)", "IC_Sup"]
+    assert 0.0 <= df_sig.loc["CARTEIRA (peso igual)", "P_Valor"] <= 1.0
 
 
 def test_walkforward_com_fixture_offline_sample_prices():
@@ -735,9 +857,24 @@ def test_walkforward_com_fixture_offline_sample_prices():
     )
     wf = ValidadorWalkForward.de_config(a, cfg_bt, cfg_wf)
     resumo = wf.executar()
-    assert len(wf.resultados["AAPL"].folds) == 3
-    assert len(wf.resultados["PETR4.SA"].folds) == 3
+    for t in ("AAPL", "PETR4.SA"):
+        res_t = wf.resultados[t]
+        assert len(res_t.folds) == 3
+        assert res_t.metricas_oos["folds_validos"] > 0
+        assert res_t.metricas_oos["trades_total"] > 0
+        assert int(res_t.folds["trades_oos"].sum()) > 0
+        eq_esp = (1.0 + res_t.retornos_oos).cumprod()
+        pd.testing.assert_series_equal(res_t.curva_patrimonio_oos, eq_esp, atol=1e-12)
+        assert np.isclose(resumo.loc[t, "Retorno_OOS_%"], (eq_esp.iloc[-1] - 1.0) * 100.0, atol=1e-10)
+        assert np.isclose(resumo.loc[t, "Sharpe_OOS"], res_t.metricas_oos["sharpe"], equal_nan=True)
+
     assert "CARTEIRA (peso igual)" in resumo.index
+    assert wf.carteira_oos is not None
+    assert np.isclose(
+        resumo.loc["CARTEIRA (peso igual)", "Retorno_OOS_%"],
+        (wf.carteira_oos["curva_patrimonio"].iloc[-1] - 1.0) * 100.0,
+        atol=1e-10,
+    )
 
 
 def test_wfe_retorna_nan_quando_is_negativo_sem_sinal_invertido():
@@ -779,7 +916,14 @@ def test_grade_parametros_default_funciona_para_todas_estrategias(estrategia):
     )
     resumo = wf.executar()
     assert "TEST" in resumo.index
-    assert len(wf.resultados["TEST"].folds) == 4
+    res = wf.resultados["TEST"]
+    assert len(res.folds) == 4
+    assert res.metricas_oos["folds_validos"] > 0
+    assert res.metricas_oos["trades_total"] > 0
+    assert int(res.folds["trades_oos"].sum()) > 0
+    assert np.isfinite(res.curva_patrimonio_oos.iloc[-1])
+    assert res.curva_patrimonio_oos.iloc[-1] > 0.0
+    assert res.folds.loc[res.folds["elegivel"], "parametros"].notna().all()
 
 
 # ------------------------------------------------------------------
@@ -1369,3 +1513,283 @@ def test_buy_and_hold_verifica_coluna_ticker_em_dados_abertura():
     res_bt_ev = Backtester.de_config(a, cfg_bt_ev)._rodar_ativo("PETR4.SA", min_barras=1, inicio_corte=idx[39])
     assert res_bt_ev is not None
     assert np.isclose(res_bt_ev["bh"].iloc[0], esperado_bh0, atol=1e-12)
+
+
+# ------------------------------------------------------------------
+# 9. Regressivos do Lote C (cobertura completa de bordas e contratos)
+# ------------------------------------------------------------------
+def test_grade_com_none_em_stops_e_atr_mult():
+    """Grade misturando None e valores numéricos em stop_loss/trailing_stop/atr_mult roda sem TypeError."""
+    close, open_s = _serie_oscilatoria(n=130, seed=21)
+    high = np.maximum(close, open_s) * 1.03
+    low = np.minimum(close, open_s) * 0.97
+    a = _analista_sintetico(close, open_s, maxima=high, minima=low)
+    a.rsi_janela = 6
+
+    cfg_bt = ConfigBacktest(estrategia="sma", custo=0.001, caixa_rende_rf=False)
+    grade_dict = {
+        "sma_curta": [4, 6],
+        "sma_longa": [14],
+        "stop_loss": [None, 0.05],
+        "trailing_stop": [None, 0.08],
+        "atr_mult": [None, 2.0],
+    }
+    cfg_wf = ConfigWalkForward(
+        modo="rolling",
+        janela_treino=50,
+        janela_teste=20,
+        grade_parametros=grade_dict,
+        criterio_selecao="sharpe",
+        min_trades_treino=1,
+        n_amostras_bootstrap=50,
+    )
+    res = ValidadorWalkForward.de_config(a, cfg_bt, cfg_wf).executar_ativo("TEST")
+    assert len(res.folds) == 4
+    assert res.metricas_oos["folds_validos"] > 0
+    assert res.metricas_oos["trades_total"] > 0
+    assert np.isfinite(res.curva_patrimonio_oos.iloc[-1])
+
+    # Também valida lista de dicionários com valores None explícitos
+    grade_lista = [
+        {"sma_curta": 4, "sma_longa": 14, "stop_loss": None, "atr_mult": None},
+        {"sma_curta": 4, "sma_longa": 14, "stop_loss": 0.05, "atr_mult": 2.0},
+    ]
+    res_lista = ValidadorWalkForward.de_config(
+        a,
+        cfg_bt,
+        ConfigWalkForward(
+            modo="rolling",
+            janela_treino=50,
+            janela_teste=20,
+            grade_parametros=grade_lista,
+            criterio_selecao="retorno_total",
+            min_trades_treino=1,
+            n_amostras_bootstrap=50,
+        ),
+    ).executar_ativo("TEST")
+    assert res_lista.metricas_oos["folds_validos"] > 0
+    assert "stop_loss" in res_lista.estabilidade_parametros["por_parametro"]
+
+
+def test_motivos_fallback_warmup_insuficiente_score_nao_finito_e_falha_oos(monkeypatch, caplog):
+    """Cobre explicitamente os motivos warmup_insuficiente, score_nao_finito e falha OOS."""
+    idx = pd.date_range("2020-01-06", periods=80, freq="W-MON")
+    rf = pd.Series(0.001, index=idx)
+
+    # 1) score_nao_finito: preço constante + min_trades_treino=0 + criterio='sharpe' -> std=0 -> score=NaN
+    close_const = pd.Series(100.0, index=idx)
+    a_const = _analista_sintetico(close_const, rf=rf)
+    a_const.rsi_janela = 5
+    cfg_bt_rf = ConfigBacktest(estrategia="sma", custo=0.0, caixa_rende_rf=True)
+    cfg_wf_score = ConfigWalkForward(
+        modo="rolling",
+        janela_treino=40,
+        janela_teste=20,
+        grade_parametros={"sma_curta": [3], "sma_longa": [10]},
+        criterio_selecao="sharpe",
+        min_trades_treino=0,
+        n_amostras_bootstrap=50,
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="financas.walkforward"):
+        res_score = ValidadorWalkForward.de_config(a_const, cfg_bt_rf, cfg_wf_score).executar_ativo("TEST")
+    assert (res_score.folds["elegivel"] == False).all()  # noqa: E712
+    assert (res_score.folds["motivo_fallback"] == "score_nao_finito").all()
+    pd.testing.assert_series_equal(res_score.retornos_oos, rf.iloc[40:], check_names=False)
+    assert any("score_nao_finito" in r.message for r in caplog.records)
+
+    # 2) warmup_insuficiente: (a) chamada direta com sub_treino curto (<= max_warmup) e (b) IS retorna None
+    close_osc, open_osc = _serie_oscilatoria(n=80, seed=12)
+    a_osc = _analista_sintetico(close_osc, open_osc, rf=rf)
+    a_osc.rsi_janela = 5
+    wf_wu = ValidadorWalkForward.de_config(a_osc, cfg_bt_rf, cfg_wf_score)
+    sub_curto = _analista_sintetico(close_osc.iloc[:8], open_osc.iloc[:8], rf=rf.iloc[:8])
+    params_wu, cfg_wu, res_wu, score_wu, motivo_wu = wf_wu._otimizar_fold("TEST", sub_curto)
+    assert params_wu is None and cfg_wu is None and res_wu is None
+    assert np.isnan(score_wu)
+    assert motivo_wu == "warmup_insuficiente"
+
+    orig_rodar = Backtester._rodar_ativo
+
+    def _rodar_is_none(self, ticker, *args, **kwargs):
+        if kwargs.get("pos_ef_override") is None:
+            return None
+        return orig_rodar(self, ticker, *args, **kwargs)
+
+    monkeypatch.setattr(Backtester, "_rodar_ativo", _rodar_is_none)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="financas.walkforward"):
+        res_wu_full = wf_wu.executar_ativo("TEST")
+    assert (res_wu_full.folds["elegivel"] == False).all()  # noqa: E712
+    assert (res_wu_full.folds["motivo_fallback"] == "warmup_insuficiente").all()
+    assert any("warmup_insuficiente" in r.message for r in caplog.records)
+
+    # 3) falha_oos (Lote B: simulação OOS contínua retorna None -> ValueError explícito)
+    def _rodar_oos_none(self, ticker, *args, **kwargs):
+        if kwargs.get("pos_ef_override") is not None:
+            return None
+        return orig_rodar(self, ticker, *args, **kwargs)
+
+    monkeypatch.setattr(Backtester, "_rodar_ativo", _rodar_oos_none)
+    with pytest.raises(ValueError, match="falha ao simular série OOS contínua"):
+        wf_wu.executar_ativo("TEST")
+
+
+def test_walkforward_execucao_fechamento_vetorizado_e_eventos():
+    """Valida execucao='fechamento' contra Backtester de referência e BH close-to-close."""
+    close, open_s = _serie_oscilatoria(n=100, seed=41)
+    # Gap artificial na 1ª barra OOS não deve afetar execucao='fechamento' nem BH close-to-close
+    open_s = open_s.copy()
+    open_s.iloc[50] = close.iloc[49] * 1.40
+
+    a = _analista_sintetico(close, open_s)
+    a.rsi_janela = 6
+    custo = 0.002
+    cfg_wf = ConfigWalkForward(
+        modo="rolling",
+        janela_treino=50,
+        janela_teste=25,
+        passo=25,
+        grade_parametros={"sma_curta": [4], "sma_longa": [14]},
+        criterio_selecao="retorno_total",
+        min_trades_treino=1,
+        n_amostras_bootstrap=50,
+    )
+
+    for slippage in (0.0, 1e-12):
+        cfg_bt = ConfigBacktest(
+            estrategia="sma",
+            sma_curta=4,
+            sma_longa=14,
+            custo=custo,
+            slippage_base=slippage,
+            caixa_rende_rf=False,
+            execucao="fechamento",
+        )
+        res_wf = ValidadorWalkForward.de_config(a, cfg_bt, cfg_wf).executar_ativo("TEST")
+        res_ref = Backtester.de_config(a, cfg_bt)._rodar_ativo("TEST", min_barras=1, inicio_corte=close.index[49])
+        assert res_ref is not None
+        assert res_wf.metricas_oos["folds_validos"] == 2
+        assert res_wf.metricas_oos["trades_total"] > 0
+        pd.testing.assert_series_equal(res_wf.retornos_oos, res_ref["estrategia"], atol=1e-11)
+
+        r_bruto_0 = float(close.iloc[50] / close.iloc[49] - 1.0)
+        esperado_bh_0 = (1.0 - custo) * (1.0 + r_bruto_0) - 1.0
+        assert np.isclose(res_wf.retornos_bh_oos.iloc[0], esperado_bh_0, atol=1e-12)
+
+
+def test_passo_maior_que_janela_teste_rejeitado_conforme_lote_b():
+    """Lote B: passo > janela_teste é rejeitado em ConfigWalkForward, ValidadorWalkForward e gerar_janelas."""
+    idx = pd.date_range("2020-01-06", periods=100, freq="W-MON")
+    close, open_s = _serie_oscilatoria(n=100, seed=15)
+    a = _analista_sintetico(close, open_s)
+
+    with pytest.raises(ValueError, match="passo"):
+        ConfigWalkForward(janela_treino=40, janela_teste=10, passo=11)
+    with pytest.raises(ValueError, match="passo"):
+        ValidadorWalkForward(a, janela_treino=40, janela_teste=10, passo=11)
+    with pytest.raises(ValueError, match="passo"):
+        gerar_janelas_walkforward(idx, modo="rolling", janela_treino=40, janela_teste=10, passo=11)
+
+
+def test_eh_melhor_candidato_desempate_intermediario():
+    """Valida todos os níveis de desempate em _eh_melhor_candidato (score -> sharpe -> total -> chave)."""
+    chave_a = (("sma_curta", 3), ("sma_longa", 10))
+    chave_b = (("sma_curta", 5), ("sma_longa", 10))
+    chave_none = (("sma_curta", 3), ("stop_loss", None))
+    chave_float = (("sma_curta", 3), ("stop_loss", 0.05))
+
+    # 1) Primeiro candidato sempre vence
+    assert _eh_melhor_candidato(1.0, 0.5, 0.1, chave_a, None) is True
+
+    # 2) Score maior vence (incluindo +inf sobre finito)
+    melhor_base = (1.0, 0.5, 0.1, chave_a)
+    assert _eh_melhor_candidato(1.5, 0.1, 0.01, chave_b, melhor_base) is True
+    assert _eh_melhor_candidato(math.inf, 0.1, 0.01, chave_b, melhor_base) is True
+    assert _eh_melhor_candidato(0.9, 5.0, 2.0, chave_a, melhor_base) is False
+
+    # 3) Empate no score (dentro de 1e-12 ou ambos +inf): desempata por Sharpe
+    assert _eh_melhor_candidato(1.0 + 1e-13, 0.8, 0.05, chave_b, melhor_base) is True
+    assert _eh_melhor_candidato(1.0, 0.4, 0.99, chave_a, melhor_base) is False
+    melhor_inf = (math.inf, 1.2, 0.2, chave_a)
+    assert _eh_melhor_candidato(math.inf, 1.8, 0.1, chave_b, melhor_inf) is True
+    # Sharpe finito vence Sharpe NaN
+    assert _eh_melhor_candidato(1.0, 0.1, 0.05, chave_b, (1.0, math.nan, 0.5, chave_a)) is True
+
+    # 4) Empate no score e no Sharpe: desempata por retorno total
+    assert _eh_melhor_candidato(1.0, 0.5 + 1e-13, 0.25, chave_b, melhor_base) is True
+    assert _eh_melhor_candidato(1.0, 0.5, 0.05, chave_a, melhor_base) is False
+    # Total finito vence total NaN quando score e sharpe empatam
+    assert _eh_melhor_candidato(1.0, 0.5, -0.1, chave_b, (1.0, 0.5, math.nan, chave_a)) is True
+
+    # 5) Empate total (score, sharpe e total): desempata pela chave canónica (None < numérico)
+    assert _eh_melhor_candidato(1.0, 0.5, 0.1, chave_a, (1.0, 0.5, 0.1, chave_b)) is True
+    assert _eh_melhor_candidato(1.0, 0.5, 0.1, chave_b, (1.0, 0.5, 0.1, chave_a)) is False
+    assert _eh_melhor_candidato(1.0, 0.5, 0.1, chave_none, (1.0, 0.5, 0.1, chave_float)) is True
+    assert _eh_melhor_candidato(1.0, 0.5, 0.1, chave_float, (1.0, 0.5, 0.1, chave_none)) is False
+
+
+def test_executar_falha_parcial_de_ticker_e_avaliar_significancia_antes_de_executar(caplog):
+    """Testa falha parcial de ticker em executar() (1 válido e 2 válidos) e erro antes de executar()."""
+    idx = pd.date_range("2020-01-06", periods=100, freq="W-MON")
+    c1, o1 = _serie_oscilatoria(n=100, seed=5)
+    c2, o2 = _serie_oscilatoria(n=100, seed=11)
+    c_curto = pd.Series(np.nan, index=idx)
+    c_curto.iloc[-20:] = np.linspace(10.0, 12.0, 20)
+    c1.index = idx
+    o1.index = idx
+    c2.index = idx
+    o2.index = idx
+
+    cfg_bt = ConfigBacktest(estrategia="sma", custo=0.001, caixa_rende_rf=False)
+    cfg_wf = ConfigWalkForward(
+        modo="rolling",
+        janela_treino=45,
+        janela_teste=20,
+        grade_parametros={"sma_curta": [3, 6], "sma_longa": [12, 16]},
+        criterio_selecao="sharpe",
+        min_trades_treino=1,
+        n_amostras_bootstrap=50,
+    )
+
+    # Caso 1: 1 ticker válido + 1 ticker curto -> sucesso parcial sem carteira + erro antes de executar()
+    a_parcial = AnalistaQuantitativo(["LONGO", "CURTO"], periodo="3y", intervalo="1wk", moeda_base="USD")
+    a_parcial.rsi_janela = 6
+    a_parcial.moeda_efetiva = "USD"
+    a_parcial.mercado_de = {"LONGO": "US", "CURTO": "US"}
+    a_parcial.moeda_de = {"LONGO": "USD", "CURTO": "USD"}
+    a_parcial.escala_de = {"LONGO": 1.0, "CURTO": 1.0}
+    a_parcial.dados_precos = pd.DataFrame({"LONGO": c1, "CURTO": c_curto}, index=idx)
+    a_parcial.dados_abertura = pd.DataFrame({"LONGO": o1, "CURTO": c_curto}, index=idx)
+    a_parcial.precos_nativos = a_parcial.dados_precos.copy()
+    a_parcial.abertura_nativa = a_parcial.dados_abertura.copy()
+    a_parcial.taxas_livres = pd.DataFrame({"LONGO": 0.0, "CURTO": 0.0}, index=idx)
+
+    wf_parcial = ValidadorWalkForward.de_config(a_parcial, cfg_bt, cfg_wf)
+    with pytest.raises(ValueError, match="executar"):
+        wf_parcial.avaliar_significancia()
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="financas.walkforward"):
+        resumo_1 = wf_parcial.executar()
+    assert list(resumo_1.index) == ["LONGO"]
+    assert wf_parcial.carteira_oos is None
+    assert any("CURTO" in r.message for r in caplog.records)
+
+    # Caso 2: 2 tickers válidos + 1 ticker curto -> gera carteira apenas com os 2 válidos
+    a_tri = AnalistaQuantitativo(["A", "B", "CURTO"], periodo="3y", intervalo="1wk", moeda_base="USD")
+    a_tri.rsi_janela = 6
+    a_tri.moeda_efetiva = "USD"
+    a_tri.mercado_de = {"A": "US", "B": "US", "CURTO": "US"}
+    a_tri.moeda_de = {"A": "USD", "B": "USD", "CURTO": "USD"}
+    a_tri.escala_de = {"A": 1.0, "B": 1.0, "CURTO": 1.0}
+    a_tri.dados_precos = pd.DataFrame({"A": c1, "B": c2, "CURTO": c_curto}, index=idx)
+    a_tri.dados_abertura = pd.DataFrame({"A": o1, "B": o2, "CURTO": c_curto}, index=idx)
+    a_tri.precos_nativos = a_tri.dados_precos.copy()
+    a_tri.abertura_nativa = a_tri.dados_abertura.copy()
+    a_tri.taxas_livres = pd.DataFrame({"A": 0.0, "B": 0.0, "CURTO": 0.0}, index=idx)
+
+    wf_tri = ValidadorWalkForward.de_config(a_tri, cfg_bt, cfg_wf)
+    resumo_2 = wf_tri.executar()
+    assert set(resumo_2.index) == {"A", "B", "CARTEIRA (peso igual)"}
+    assert wf_tri.carteira_oos is not None

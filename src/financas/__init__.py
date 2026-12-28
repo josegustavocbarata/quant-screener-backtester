@@ -1,5 +1,6 @@
 """Pacote `financas`: screener quantitativo multi-mercado e motor de backtest."""
 
+from financas import graficos
 from financas.analista import AnalistaQuantitativo
 from financas.backtester import Backtester
 from financas.cache import CacheDados, gerar_chave_cache
@@ -20,7 +21,7 @@ from financas.walkforward import (
     gerar_janelas_walkforward,
 )
 
-__version__ = "4.0.0"
+__version__ = "4.2.0"
 
 __all__ = [
     "AnalistaQuantitativo",
@@ -38,6 +39,7 @@ __all__ = [
     "diagnosticar_fontes",
     "gerar_chave_cache",
     "gerar_janelas_walkforward",
+    "graficos",
     "listar_mercados",
     "__version__",
 ]

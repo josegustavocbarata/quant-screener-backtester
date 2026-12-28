@@ -3,14 +3,14 @@
 - **Baseline de referência:** `v4.1` (fundida na `main`)
 - **Branch de trabalho:** `feat/v4.2-walkforward-cache`
 - **Data de referência:** 2026-12-28
-- **Estado:** Cache local persistente (Passo 2 v4.2), Lotes 1, 2 e 3 de correções da auditoria e motor de validação *walk-forward* out-of-sample (Passo 3 v4.2) implementados e validados
+- **Estado:** Versão `4.2.0` — Cache local persistente (Passo 2 v4.2), motor de validação *walk-forward* out-of-sample (Passo 3 v4.2) e Lotes A, B e C de revisão técnica concluídos e validados
 
-## 1. Validação Offline e Lint (v4.2 — Passos 2 e 3 Concluídos)
+## 1. Validação Offline e Lint (v4.2.0 — Fechamento da Revisão Técnica)
 
 | Verificação | Comando | Resultado | Observações |
 | :--- | :--- | :--- | :--- |
 | Lint e estilo | `ruff check src tests` | Aprovado (0 erros) | PEP 8 e regras do projeto sem exceções |
-| Testes offline | `pytest -v -m "not network"` | 197 aprovados, 1 deselecionado | Inclui cache persistente, regressões dos Lotes 1–3 e suíte completa de *walk-forward* (`tests/test_walkforward.py`); exclui chamadas externas de mercado |
+| Testes offline | `pytest -v -m "not network"` | 237 aprovados, 1 deselecionado | Inclui cache persistente (concorrência/Windows e idade negativa), estatística, regressões dos Lotes A–C e suíte completa de *walk-forward*; exclui chamadas externas de mercado |
 
 ## 2. Premissas Metodológicas Consolidadas
 
@@ -54,7 +54,7 @@
 - **Diretório padrão e isolamento:** caminho relativo `.cache/financas` (ignorado via `.gitignore`), sobrescrevível por `ConfigAnalise.cache_dir` ou pela variável de ambiente `FINANCAS_CACHE_DIR`. A fixture `autouse=True` em `tests/conftest.py` redireciona `FINANCAS_CACHE_DIR` para `tmp_path / "cache_test"` em todos os testes.
 - **Chave canónica (SHA-256, 16 hex):** gerada sobre payload JSON ordenado contendo `tickers` (normalizados e ordenados), `periodo` e `intervalo` (em minúsculas), `moeda_base` (normalizada em minúsculas para isolar `"USD"`, `"BRL"` e `"auto"`), `tipo_serie` e `versao_schema=1`.
 - **Escrita atómica e integridade:** cada entrada grava `<chave>.parquet` (via `pyarrow`) e `<chave>.meta.json` (`criado_em` em UTC, `parametros` e `versao_schema`) usando `tempfile.NamedTemporaryFile(dir=..., delete=False)` seguido de `os.replace()`. Antes de gravar e após ler, o índice temporal é normalizado para `DatetimeIndex` UTC *naive*, com `index.name` preservado e ordenado com `sort_index()`.
-- **TTL e recuperação de falhas:** TTL padrão de **24,0 horas** (`cache_ttl_horas`), com bypass por `usar_cache=False` ou renovação forçada por `forcar_atualizacao=True`. Arquivos `.parquet`/`.meta.json` corrompidos, incompletos ou com `versao_schema` incompatível geram `logger.warning(...)`, são removidos automaticamente e retornam *cache miss* (`None`) para recoleta transparente.
+- **TTL, concorrência no Windows e recuperação de falhas:** TTL padrão de **24,0 horas** (`cache_ttl_horas`), com bypass por `usar_cache=False` ou renovação forçada por `forcar_atualizacao=True`. Entradas com idade negativa (`criado_em` no futuro) são tratadas como expiradas com aviso. Falhas transitórias de `os.replace()` no Windows aplicam retentativas curtas sem remover entradas válidas existentes, e erros transitórios de E/S (`PermissionError`/`OSError`) ou leituras durante atualização concorrente não removem arquivos íntegros. Arquivos `.parquet`/`.meta.json` genuinamente corrompidos ou com `versao_schema` incompatível geram `logger.warning(...)`, são removidos automaticamente e retornam *cache miss* (`None`) para recoleta transparente.
 
 ## 6. Validação Walk-Forward *In-Sample* vs. *Out-of-Sample* (v4.2 — Passo 3)
 

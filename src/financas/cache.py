@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -124,6 +125,24 @@ def normalizar_indice_temporal(df: pd.DataFrame) -> pd.DataFrame:
     return copia
 
 
+def _substituir_atomico(
+    tmp_path: Path,
+    destino: Path,
+    *,
+    tentativas: int = 3,
+    espera_base_s: float = 0.01,
+) -> None:
+    """Promove arquivo temporário com `os.replace()`, com retentativas curtas para bloqueios no Windows."""
+    for tentativa in range(tentativas):
+        try:
+            os.replace(tmp_path, destino)
+            return
+        except PermissionError:
+            if tentativa + 1 >= tentativas:
+                raise
+            time.sleep(espera_base_s * (tentativa + 1))
+
+
 def _escrever_parquet_atomico(df: pd.DataFrame, destino: Path) -> None:
     """Grava DataFrame em arquivo temporário na mesma pasta e promove com `os.replace()`."""
     destino.parent.mkdir(parents=True, exist_ok=True)
@@ -138,10 +157,13 @@ def _escrever_parquet_atomico(df: pd.DataFrame, destino: Path) -> None:
         ) as tmp:
             tmp_path = Path(tmp.name)
         df.to_parquet(tmp_path, index=True)
-        os.replace(tmp_path, destino)
+        _substituir_atomico(tmp_path, destino)
     except Exception:
         if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise
 
 
@@ -162,10 +184,13 @@ def _escrever_json_atomico(payload: dict[str, Any], destino: Path) -> None:
             json.dump(payload, tmp, ensure_ascii=False, indent=2, sort_keys=True)
             tmp.flush()
             os.fsync(tmp.fileno())
-        os.replace(tmp_path, destino)
+        _substituir_atomico(tmp_path, destino)
     except Exception:
         if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise
 
 
@@ -241,8 +266,11 @@ class CacheDados:
         if metadados_extra:
             meta["extras"] = dict(metadados_extra)
 
+        tinha_entrada_anterior = parquet_path.exists() and meta_path.exists()
+        parquet_gravado = False
         try:
             _escrever_parquet_atomico(df_norm, parquet_path)
+            parquet_gravado = True
             _escrever_json_atomico(meta, meta_path)
         except ImportError as exc:
             logger.warning(
@@ -250,9 +278,18 @@ class CacheDados:
                 exc,
             )
             return False
+        except OSError as exc:
+            logger.warning("Falha de E/S ao gravar cache local para chave %s: %s", chave, exc)
+            if not tinha_entrada_anterior and parquet_gravado and not meta_path.exists():
+                try:
+                    parquet_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return False
         except Exception as exc:
             logger.warning("Falha ao gravar cache local para chave %s: %s", chave, exc)
-            self.remover(chave)
+            if not tinha_entrada_anterior:
+                self.remover(chave)
             return False
 
         return True
@@ -286,16 +323,27 @@ class CacheDados:
 
         if existe_parquet != existe_meta:
             logger.warning(
-                "Entrada de cache incompleta para chave %s (parquet=%s, meta=%s). Removendo arquivos.",
+                "Entrada de cache incompleta ou em atualização concorrente para chave %s "
+                "(parquet=%s, meta=%s). Ignorando leitura sem remover arquivos.",
                 chave,
                 existe_parquet,
                 existe_meta,
             )
-            self.remover(chave)
             return None
 
         try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            conteudo_meta = meta_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            logger.warning(
+                "Falha transitória de leitura nos metadados do cache para chave %s (%s). "
+                "Ignorando leitura sem remover entrada.",
+                chave,
+                exc,
+            )
+            return None
+
+        try:
+            meta = json.loads(conteudo_meta)
             if not isinstance(meta, dict):
                 raise ValueError("Metadados JSON não formam um objeto válido.")
             versao = meta.get("versao_schema")
@@ -330,6 +378,13 @@ class CacheDados:
             agora_utc = agora.astimezone(timezone.utc)
 
         idade_segundos = (agora_utc - criado_em).total_seconds()
+        if idade_segundos < 0.0:
+            logger.warning(
+                "Cache com timestamp no futuro (idade negativa=%.1fs) para chave %s; tratando como expirado.",
+                idade_segundos,
+                chave,
+            )
+            return None
         if idade_segundos > ttl_efetivo * 3600.0:
             logger.debug(
                 "Cache expirado para chave %s (idade=%.1fs, ttl=%.2fh).",
@@ -345,6 +400,14 @@ class CacheDados:
         except ImportError as exc:
             logger.warning(
                 "Motor Parquet indisponível (%s). Instale `pyarrow` para ler o cache local.",
+                exc,
+            )
+            return None
+        except OSError as exc:
+            logger.warning(
+                "Falha transitória de leitura no arquivo Parquet do cache para chave %s (%s). "
+                "Ignorando leitura sem remover entrada.",
+                chave,
                 exc,
             )
             return None
