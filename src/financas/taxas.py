@@ -144,20 +144,83 @@ def _normalizar_datas_diarias(idx: pd.Index) -> pd.DatetimeIndex:
     return dt_idx.normalize()
 
 
-def acumular_taxa(taxa_diaria: pd.Series, indice: pd.DatetimeIndex) -> pd.Series:
-    """Capitaliza a taxa diária dentro do período exato de cada retorno [indice[i-1], indice[i])."""
+def compoe_rf_no_indice(rf_uniao: pd.Series, indice: pd.DatetimeIndex) -> pd.Series:
+    """Reindexa RF por barra preservando juros compostos através de feriados não comuns."""
+    if len(indice) == 0:
+        return pd.Series(dtype=float, index=indice)
+    if rf_uniao is None or rf_uniao.empty:
+        return pd.Series(0.0, index=indice, dtype=float)
+    rf_limpa = rf_uniao.sort_index()
+    if rf_limpa.index.has_duplicates:
+        rf_limpa = rf_limpa.loc[~rf_limpa.index.duplicated(keep="last")]
+    uniao = rf_limpa.index.union(indice).sort_values()
+    rf_cheia = rf_limpa.reindex(uniao).fillna(0.0)
+    fator_acum = (1.0 + rf_cheia).cumprod()
+    fator_idx = fator_acum.reindex(indice)
+    rf_comp = fator_idx.pct_change()
+    rf_comp.iloc[0] = float(rf_cheia.loc[indice[0]])
+    return rf_comp.fillna(0.0)
+
+
+def _inferir_intervalo_indice(idx_datas: pd.DatetimeIndex) -> str:
+    if len(idx_datas) < 2:
+        return "1d"
+    med_dias = float(np.median(np.diff(idx_datas) / np.timedelta64(1, "D")))
+    if med_dias >= 25.0:
+        return "1mo"
+    if med_dias >= 5.0:
+        return "1wk"
+    return "1d"
+
+
+def acumular_taxa(
+    taxa_diaria: pd.Series,
+    indice: pd.DatetimeIndex,
+    intervalo: str | None = None,
+) -> pd.Series:
+    """Capitaliza a taxa diária dentro da janela exata de cada barra (`1d`, `1wk`, `1mo`).
+
+    - `1d`: acumula `(indice[i-1], indice[i]]`.
+    - `1wk` / `1mo`: Yahoo marca barras no início do período (segunda-feira / dia 1º), portanto
+      cada barra `i` acumula `[indice[i], indice[i+1])` (e a última barra estende `+7d` / `+1mo`).
+    - Propaga a última taxa diária conhecida por até 5 dias úteis no final da série para evitar
+      zerar a RF diante do atraso típico de 1–2 dias úteis na publicação do BCB.
+    """
     taxa = taxa_diaria.dropna().sort_index()
     if taxa.empty or len(indice) == 0:
         return pd.Series(0.0, index=indice)
     taxa_datas = _normalizar_datas_diarias(taxa.index)
-    taxa_norm = pd.Series(taxa.values, index=taxa_datas)
+    taxa_norm = pd.Series(taxa.values, index=taxa_datas, dtype=float)
     if taxa_norm.index.has_duplicates:
         taxa_norm = taxa_norm.loc[~taxa_norm.index.duplicated(keep="last")]
     idx_datas = _normalizar_datas_diarias(indice)
+
+    intervalo_eff = (
+        str(intervalo).strip().lower()
+        if intervalo is not None
+        else _inferir_intervalo_indice(idx_datas)
+    )
+
+    if intervalo_eff in ("1wk", "1mo"):
+        passo_fim = pd.Timedelta(days=7) if intervalo_eff == "1wk" else pd.DateOffset(months=1)
+        limites = idx_datas.append(pd.DatetimeIndex([idx_datas[-1] + passo_fim]))
+        fim_cobertura = limites[-1] - pd.Timedelta(days=1)
+        side = "left"
+    else:
+        passo_ini = (idx_datas[1] - idx_datas[0]) if len(idx_datas) > 1 else pd.Timedelta(days=1)
+        limites = idx_datas.insert(0, idx_datas[0] - passo_ini)
+        fim_cobertura = idx_datas[-1]
+        side = "right"
+
+    ultima_data = taxa_norm.index[-1]
+    if ultima_data < fim_cobertura:
+        dias_atraso = pd.bdate_range(ultima_data + pd.Timedelta(days=1), fim_cobertura)
+        if 0 < len(dias_atraso) <= 5:
+            ext = pd.Series(float(taxa_norm.iloc[-1]), index=dias_atraso, dtype=float)
+            taxa_norm = pd.concat([taxa_norm, ext])
+
     log_acum = np.concatenate([[0.0], np.log1p(taxa_norm.values).cumsum()])
-    passo_ini = (idx_datas[1] - idx_datas[0]) if len(idx_datas) > 1 else pd.Timedelta(days=7)
-    limites = idx_datas.insert(0, idx_datas[0] - passo_ini)
-    pos_limites = taxa_norm.index.searchsorted(limites, side="left")
+    pos_limites = taxa_norm.index.searchsorted(limites, side=side)
     inicios, fins = pos_limites[:-1], pos_limites[1:]
     return pd.Series(np.expm1(log_acum[fins] - log_acum[inicios]), index=indice)
 
@@ -199,7 +262,8 @@ def taxa_da_moeda(
             diaria = treasury_diario(ini_busca, fim)
         else:
             diaria, nota = fred_diario(fonte["series"], ini_busca, fim)
-        return acumular_taxa(diaria, indice), f"{fonte['nome']} | histórico{nota}", False
+        intervalo_rf = {252: "1d", 52: "1wk", 12: "1mo"}.get(int(fator))
+        return acumular_taxa(diaria, indice, intervalo=intervalo_rf), f"{fonte['nome']} | histórico{nota}", False
     except Exception as exc:
         logger.warning("Taxa histórica de %s indisponível (%s). Ativando plano B...", moeda, exc)
 

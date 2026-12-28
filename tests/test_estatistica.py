@@ -241,3 +241,92 @@ def test_bootstrap_sharpe_reamostras_em_caixa_std_zero_contam_como_sharpe_zero(c
     assert np.isclose(res["ic_inf"], 0.0, atol=1e-12)
     assert res["ic_sup"] > 0.0
     assert any(rec.levelno == logging.WARNING for rec in caplog.records)
+
+
+def test_bootstrap_sharpe_caixa_sem_rf_com_rf_positivo_contabiliza_media_negativa(caplog):
+    """Passo 3 A1: reamostras com variância nula e média negativa entram em p_valor como <= 0 (não NaN)."""
+    # 57 barras em caixa (ret=0.0) com rf=0.002 -> excesso = -0.002 (< -1e-12) e 3 barras de ganho forte
+    ret = np.zeros(60, dtype=float)
+    ret[:3] = [0.15, 0.16, 0.14]
+
+    with caplog.at_level(logging.WARNING, logger="financas.estatistica"):
+        res_neg = bootstrap_sharpe(ret, rf=0.002, fator=52, n_amostras=500, tamanho_bloco=10, seed=42)
+
+    assert np.isfinite(res_neg["sharpe_obs"]) and res_neg["sharpe_obs"] > 0.0
+    # Maioria das reamostras fica 100% em caixa (excesso = -0.002 < 0): deve entrar no numerador e denominador!
+    assert res_neg["p_valor"] > 0.50
+    assert np.isnan(res_neg["ic_inf"])
+    assert np.isnan(res_neg["ic_sup"])
+    assert any(rec.levelno == logging.WARNING for rec in caplog.records)
+
+    # Caso simétrico: variância nula e média positiva (ex.: 57 barras com +0.01 e 3 barras com -0.02, rf=0)
+    ret_pos = np.full(60, 0.01, dtype=float)
+    ret_pos[:3] = [-0.02, -0.03, -0.01]
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="financas.estatistica"):
+        res_pos = bootstrap_sharpe(ret_pos, rf=0.0, fator=52, n_amostras=500, tamanho_bloco=10, seed=42)
+
+    assert np.isfinite(res_pos["sharpe_obs"]) and res_pos["sharpe_obs"] > 0.0
+    # Reamostras 100% +0.01 entram apenas no denominador de p_valor (como > 0), retornando NaN para IC com warning
+    assert res_pos["p_valor"] < 0.05
+    assert np.isnan(res_pos["ic_inf"])
+    assert np.isnan(res_pos["ic_sup"])
+    assert any(rec.levelno == logging.WARNING for rec in caplog.records)
+
+
+def test_bootstrap_sharpe_rejeita_rf_booleano_retornos_2d_e_aceita_sequence_generica():
+    """Passo 3 M1: rejeita rf bool e retornos 2D; aceita Sequence genérica (pd.Index, range)."""
+    rng = np.random.default_rng(19)
+    ret = pd.Series(rng.normal(0.005, 0.02, 40))
+
+    # Rejeita rf booleano (escalar e sequência)
+    for rf_bool in (True, False, np.bool_(True), [True] * 40, np.zeros(40, dtype=bool), pd.Series([False] * 40)):
+        with pytest.raises(ValueError):
+            bootstrap_sharpe(ret, rf=rf_bool, fator=52, n_amostras=100, seed=42)
+        with pytest.raises(ValueError):
+            bootstrap_sharpe(ret.to_numpy(), rf=rf_bool, fator=52, n_amostras=100, seed=42)
+
+    # Rejeita retornos 2D (ndarray 2D e DataFrame)
+    with pytest.raises(ValueError):
+        bootstrap_sharpe(np.zeros((20, 2)), rf=0.0, fator=52, n_amostras=100, seed=42)
+    with pytest.raises(ValueError):
+        bootstrap_sharpe(pd.DataFrame({"a": ret, "b": ret}), rf=0.0, fator=52, n_amostras=100, seed=42)
+
+    # Aceita Sequence genérica: pd.Index e range
+    rf_idx = pd.Index(np.linspace(0.0005, 0.001, len(ret)))
+    ref_idx = bootstrap_sharpe(ret, rf=rf_idx.to_numpy(), fator=52, n_amostras=200, seed=42)
+    res_idx_s = bootstrap_sharpe(ret, rf=rf_idx, fator=52, n_amostras=200, seed=42)
+    res_idx_arr = bootstrap_sharpe(ret.to_numpy(), rf=rf_idx, fator=52, n_amostras=200, seed=42)
+    assert res_idx_s == ref_idx
+    assert res_idx_arr == ref_idx
+
+    rf_rng = range(len(ret))
+    ref_rng = bootstrap_sharpe(ret, rf=np.arange(len(ret), dtype=float), fator=52, n_amostras=200, seed=42)
+    res_rng_s = bootstrap_sharpe(ret, rf=rf_rng, fator=52, n_amostras=200, seed=42)
+    res_rng_arr = bootstrap_sharpe(ret.to_numpy(), rf=rf_rng, fator=52, n_amostras=200, seed=42)
+    assert res_rng_s == ref_rng
+    assert res_rng_arr == ref_rng
+
+
+def test_bootstrap_sharpe_avisa_indice_disjunto_e_nans_intercalados(caplog):
+    """Passo 3 M2: emite logger.warning para índice de rf disjunto de retornos ou NaNs intercalados."""
+    idx_ret = pd.date_range("2024-01-01", periods=50, freq="W-MON")
+    idx_outro = pd.date_range("2020-01-06", periods=50, freq="W-MON")
+    rng = np.random.default_rng(73)
+    ret = pd.Series(rng.normal(0.006, 0.018, len(idx_ret)), index=idx_ret)
+    rf_disjunto = pd.Series(0.001, index=idx_outro)
+
+    with caplog.at_level(logging.WARNING, logger="financas.estatistica"):
+        res_disj = bootstrap_sharpe(ret, rf=rf_disjunto, fator=52, n_amostras=200, seed=42)
+    assert np.isfinite(res_disj["sharpe_obs"])
+    assert any("disjunt" in rec.message.lower() or "índice" in rec.message.lower() for rec in caplog.records)
+
+    # NaNs intercalados quebram contiguidade dos blocos -> deve emitir logger.warning
+    ret_nan = ret.copy()
+    ret_nan.iloc[10] = np.nan
+    ret_nan.iloc[25] = np.nan
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="financas.estatistica"):
+        res_nan = bootstrap_sharpe(ret_nan, rf=0.0, fator=52, n_amostras=200, seed=42)
+    assert np.isfinite(res_nan["sharpe_obs"])
+    assert any("nan" in rec.message.lower() or "intercalad" in rec.message.lower() for rec in caplog.records)

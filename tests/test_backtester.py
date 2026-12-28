@@ -559,12 +559,9 @@ def test_carteira_soma_ir_pago_dos_ativos():
     assert "CARTEIRA (peso igual)" in df.index
     assert np.isclose(df.loc["AAA", "IR_Pago"], 3_000.0, atol=1e-9)
     assert np.isclose(df.loc["BBB", "IR_Pago"], 1_500.0, atol=1e-9)
-    assert np.isclose(
-        df.loc["CARTEIRA (peso igual)", "IR_Pago"],
-        sum(r["ir_pago"] for r in bt.resultados.values()),
-        atol=1e-9,
-    )
-    assert np.isclose(df.loc["CARTEIRA (peso igual)", "IR_Pago"], 4_500.0, atol=1e-9)
+    # Na CARTEIRA cada ativo opera com capital_inicial / 2 (50k):
+    # AAA lucra 10k (IR 1.500) + BBB lucra 5k (IR 750) -> IR consolidado = 2.250
+    assert np.isclose(df.loc["CARTEIRA (peso igual)", "IR_Pago"], 2_250.0, atol=1e-9)
 
 
 def test_max_dd_duracao_recuperada_e_aberta_ate_final():
@@ -1055,8 +1052,8 @@ def test_slippage_volume_zero_fallback_causal_e_penalidade_conservadora(caplog):
         res_sem_vol = Backtester(a_sem_vol, **params)._rodar_ativo("TEST", min_barras=3)
     assert res_sem_vol is not None
     assert any(rec.levelno == logging.WARNING for rec in caplog.records)
-    # Sem zerar o impacto: taxa conservadora = custo(0.001) + slippage_base(0.002) + impacto(0.1) = 0.103
-    esperado_conservador = (1.0 - 0.103) * (110.0 / 100.0) - 1.0
+    # Sem zerar o impacto: taxa = custo(0.001) + slippage_base(0.002) + penalidade_sem_volume(0.01) = 0.013
+    esperado_conservador = (1.0 - 0.013) * (110.0 / 100.0) - 1.0
     assert np.isclose(res_sem_vol["estrategia"].loc[idx[4]], esperado_conservador, atol=1e-12)
 
 
@@ -1100,9 +1097,9 @@ def test_avisos_dinamicos_e_calmar_tolerancia_ruido():
 
 
 def test_premissa_ir_carteira_documentada_e_avisada(caplog):
-    """Achado #13: IR da CARTEIRA agrega imposto por ativo, sem compensação cruzada e com isenção por ativo."""
+    """Premissa de IR na CARTEIRA: livro fiscal mensal consolidado com compensação cruzada e isenção só .SA."""
     doc_executar = (Backtester.executar.__doc__ or "").lower()
-    assert "individualmente por ativo" in doc_executar
+    assert "consolidada" in doc_executar
     assert "compensação cruzada" in doc_executar
     assert "isenção" in doc_executar
 
@@ -1113,37 +1110,37 @@ def test_premissa_ir_carteira_documentada_e_avisada(caplog):
             "2025-01-06",  # inicio (pos=0)
             "2025-01-07",  # sinal compra (close > 100)
             "2025-01-08",  # compra na abertura a 100; fecha abaixo do anterior -> pos=0
-            "2025-01-09",  # AAA vende com prejuízo (-10%), BBB vende com lucro (+10%)
+            "2025-01-09",  # PETR4.SA vende com prejuízo (-10%), VALE3.SA vende com lucro (+10%)
             "2025-01-10",
         ]
     )
     close_df = pd.DataFrame(
         {
-            "AAA": [100.0, 100.0, 100.0, 110.0, 105.0, 90.0, 90.0],
-            "BBB": [100.0, 100.0, 100.0, 110.0, 105.0, 110.0, 110.0],
+            "PETR4.SA": [100.0, 100.0, 100.0, 110.0, 105.0, 90.0, 90.0],
+            "VALE3.SA": [100.0, 100.0, 100.0, 110.0, 105.0, 110.0, 110.0],
         },
         index=idx,
     )
     abert_df = pd.DataFrame(
         {
-            "AAA": [100.0, 100.0, 100.0, 100.0, 100.0, 90.0, 90.0],
-            "BBB": [100.0, 100.0, 100.0, 100.0, 100.0, 110.0, 110.0],
+            "PETR4.SA": [100.0, 100.0, 100.0, 100.0, 100.0, 90.0, 90.0],
+            "VALE3.SA": [100.0, 100.0, 100.0, 100.0, 100.0, 110.0, 110.0],
         },
         index=idx,
     )
-    a = AnalistaQuantitativo(["AAA", "BBB"], periodo="3y", intervalo="1d", moeda_base="USD")
-    a.moeda_efetiva = "USD"
-    a.mercado_de = {"AAA": "US", "BBB": "US"}
-    a.moeda_de = {"AAA": "USD", "BBB": "USD"}
-    a.escala_de = {"AAA": 1.0, "BBB": 1.0}
+    a = AnalistaQuantitativo(["PETR4.SA", "VALE3.SA"], periodo="3y", intervalo="1d", moeda_base="BRL")
+    a.moeda_efetiva = "BRL"
+    a.mercado_de = {"PETR4.SA": "BR", "VALE3.SA": "BR"}
+    a.moeda_de = {"PETR4.SA": "BRL", "VALE3.SA": "BRL"}
+    a.escala_de = {"PETR4.SA": 1.0, "VALE3.SA": 1.0}
     a.dados_precos = close_df
     a.dados_abertura = abert_df
     a.precos_nativos = close_df.copy()
     a.abertura_nativa = abert_df.copy()
-    a.taxas_livres = pd.DataFrame(0.0, index=idx, columns=["AAA", "BBB"])
+    a.taxas_livres = pd.DataFrame(0.0, index=idx, columns=["PETR4.SA", "VALE3.SA"])
     a.rsi_janela = 2
 
-    # 1) Multi-ativo com IR ativo: prejuízo em AAA (-10k) não compensa lucro em BBB (+10k -> IR 1.500)
+    # 1) Multi-ativo com IR ativo: prejuízo em PETR4.SA (-5k) compensa lucro em VALE3.SA (+5k) => IR = 0
     bt_ir = Backtester(
         a,
         estrategia="sma",
@@ -1159,48 +1156,402 @@ def test_premissa_ir_carteira_documentada_e_avisada(caplog):
     with caplog.at_level(logging.WARNING, logger="financas.backtester"):
         df_ir = bt_ir.executar(min_barras=3)
 
-    assert np.isclose(df_ir.loc["AAA", "IR_Pago"], 0.0, atol=1e-9)
-    assert np.isclose(df_ir.loc["BBB", "IR_Pago"], 1_500.0, atol=1e-9)
-    assert np.isclose(df_ir.loc["CARTEIRA (peso igual)", "IR_Pago"], 1_500.0, atol=1e-9)
+    assert np.isclose(df_ir.loc["PETR4.SA", "IR_Pago"], 0.0, atol=1e-9)
+    assert np.isclose(df_ir.loc["VALE3.SA", "IR_Pago"], 1_500.0, atol=1e-9)
+    assert np.isclose(df_ir.loc["CARTEIRA (peso igual)", "IR_Pago"], 0.0, atol=1e-9)
 
     avisos_ir = " ".join(bt_ir.avisos()).lower()
-    assert "individualmente por ativo" in avisos_ir
+    assert "consolidado" in avisos_ir
     assert "compensação cruzada" in avisos_ir
     assert "isenção" in avisos_ir
     assert any("compensação cruzada" in rec.message.lower() for rec in caplog.records)
 
-    # 2) Isenção mensal aplicada por ativo: cada venda <= 20k fica isenta mesmo somando > 20k na carteira
-    bt_isento = Backtester(
-        a,
-        estrategia="sma",
-        custo=0.0,
-        sma_curta=1,
-        sma_longa=2,
-        caixa_rende_rf=False,
-        execucao="abertura",
-        capital_inicial=15_000.0,
-        aliquota_ir=0.15,
-        isencao_mensal_ir=20_000.0,
-    )
-    df_isento = bt_isento.executar(min_barras=3)
-    assert np.isclose(df_isento.loc["AAA", "IR_Pago"], 0.0, atol=1e-9)
-    assert np.isclose(df_isento.loc["BBB", "IR_Pago"], 0.0, atol=1e-9)
-    assert np.isclose(df_isento.loc["CARTEIRA (peso igual)", "IR_Pago"], 0.0, atol=1e-9)
-
-    # 3) Sem IR (aliquota_ir=0) ou com ativo único, o aviso específico de IR da CARTEIRA não é emitido
+    # 2) Sem IR (aliquota_ir=0) ou com ativo único, o aviso específico de IR da CARTEIRA não é emitido
     bt_sem_ir = Backtester(
         a, estrategia="sma", custo=0.0, sma_curta=1, sma_longa=2, caixa_rende_rf=False, aliquota_ir=0.0
     )
     bt_sem_ir.executar(min_barras=3)
     assert "compensação cruzada" not in " ".join(bt_sem_ir.avisos()).lower()
 
-    a_unico = _analista_sintetico(close_df["BBB"], abert_df["BBB"], ticker="BBB", intervalo="1d")
+    a_unico = _analista_sintetico(close_df["VALE3.SA"], abert_df["VALE3.SA"], ticker="VALE3.SA", intervalo="1d")
     a_unico.rsi_janela = 2
     bt_unico = Backtester(
         a_unico, estrategia="sma", custo=0.0, sma_curta=1, sma_longa=2, caixa_rende_rf=False, aliquota_ir=0.15
     )
     bt_unico.executar(min_barras=3)
     assert "compensação cruzada" not in " ".join(bt_unico.avisos()).lower()
+
+
+def test_carteira_aloca_capital_dividido_por_n_no_impacto_volume():
+    """Passo 2 A1: CARTEIRA com N ativos aloca capital_inicial/N por ativo sem inflar impacto_volume por N."""
+    idx = pd.date_range("2025-01-06", periods=8, freq="W-MON")
+    close_s = pd.Series([100.0, 100.0, 100.0, 110.0, 110.0, 105.0, 105.0, 105.0], index=idx)
+    abert_s = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0, 110.0, 100.0, 100.0], index=idx)
+    vol_s = pd.Series(2_000.0, index=idx)
+
+    # Dois ativos idênticos: na carteira cada ativo opera com capital_inicial / 2 = 50_000
+    a_cart = AnalistaQuantitativo(["AAA", "BBB"], periodo="1y", intervalo="1wk", moeda_base="USD")
+    a_cart.moeda_efetiva = "USD"
+    a_cart.mercado_de = {"AAA": "US", "BBB": "US"}
+    a_cart.moeda_de = {"AAA": "USD", "BBB": "USD"}
+    a_cart.escala_de = {"AAA": 1.0, "BBB": 1.0}
+    a_cart.dados_precos = pd.DataFrame({"AAA": close_s, "BBB": close_s}, index=idx)
+    a_cart.dados_abertura = pd.DataFrame({"AAA": abert_s, "BBB": abert_s}, index=idx)
+    a_cart.precos_nativos = a_cart.dados_precos.copy()
+    a_cart.abertura_nativa = a_cart.dados_abertura.copy()
+    a_cart.dados_volume = pd.DataFrame({"AAA": vol_s, "BBB": vol_s}, index=idx)
+    a_cart.taxas_livres = pd.DataFrame(0.0, index=idx, columns=["AAA", "BBB"])
+    a_cart.rsi_janela = 2
+
+    a_ref = _analista_sintetico(close_s, abert_s, volume=vol_s, ticker="AAA", intervalo="1wk")
+    a_ref.rsi_janela = 2
+
+    params = dict(
+        estrategia="sma",
+        custo=0.001,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        slippage_base=0.002,
+        impacto_volume=0.1,
+    )
+    bt_cart = Backtester(a_cart, capital_inicial=100_000.0, **params)
+    bt_cart.executar(min_barras=3)
+    assert bt_cart.carteira is not None
+
+    # Referência com capital = 50_000 (exatamente 1/2 do capital da carteira)
+    bt_meio = Backtester(a_ref, capital_inicial=50_000.0, **params)
+    res_meio = bt_meio._rodar_ativo("AAA", min_barras=3)
+    assert res_meio is not None
+
+    # A carteira de dois ativos idênticos deve reproduzir o retorno com 50_000 por ativo (não 100_000)
+    pd.testing.assert_series_equal(
+        bt_cart.carteira["estrategia"],
+        res_meio["estrategia"],
+        atol=1e-12,
+        check_names=False,
+        check_freq=False,
+    )
+    # E deve sofrer menor impacto de liquidez (maior retorno) do que o ativo isolado com 100_000
+    assert bt_cart.carteira["estrategia"].loc[idx[4]] > bt_cart.resultados["AAA"]["estrategia"].loc[idx[4]]
+
+
+def test_carteira_ir_consolidado_compensacao_cruzada_isencao_br_e_conversao_brl():
+    """Passo 2 A1, M4, M5: livro fiscal mensal consolidado da CARTEIRA (compensação, isenção só BR e BRL)."""
+    idx = pd.to_datetime(
+        [
+            "2025-01-02",
+            "2025-01-03",
+            "2025-01-06",  # inicio
+            "2025-01-07",  # sinal compra 1 (close > 100)
+            "2025-01-08",  # compra na abertura a 100; fecha abaixo do anterior -> pos=0
+            "2025-01-09",  # venda 1 na abertura
+            "2025-01-10",
+        ]
+    )
+
+    def _montar_analista_2(t1, t2, close1, close2, ab1, ab2, moeda_base="BRL", fx_brl=None):
+        a = AnalistaQuantitativo([t1, t2], periodo="1y", intervalo="1d", moeda_base=moeda_base)
+        a.moeda_efetiva = moeda_base
+        m1 = "BR" if t1.endswith(".SA") else "US"
+        m2 = "BR" if t2.endswith(".SA") else "US"
+        cur1 = "BRL" if m1 == "BR" else "USD"
+        cur2 = "BRL" if m2 == "BR" else "USD"
+        a.mercado_de = {t1: m1, t2: m2}
+        a.moeda_de = {t1: cur1, t2: cur2}
+        a.escala_de = {t1: 1.0, t2: 1.0}
+        close_df = pd.DataFrame({t1: close1, t2: close2}, index=idx)
+        abert_df = pd.DataFrame({t1: ab1, t2: ab2}, index=idx)
+        a.dados_precos = close_df
+        a.dados_abertura = abert_df
+        if fx_brl is not None and moeda_base == "USD":
+            # Preços nativos em BRL para .SA; para US nativo == USD
+            nat_c = close_df.copy()
+            nat_a = abert_df.copy()
+            if cur1 == "BRL":
+                nat_c[t1] = close_df[t1] * fx_brl
+                nat_a[t1] = abert_df[t1] * fx_brl
+            if cur2 == "BRL":
+                nat_c[t2] = close_df[t2] * fx_brl
+                nat_a[t2] = abert_df[t2] * fx_brl
+            a.precos_nativos = nat_c
+            a.abertura_nativa = nat_a
+        else:
+            a.precos_nativos = close_df.copy()
+            a.abertura_nativa = abert_df.copy()
+        a.taxas_livres = pd.DataFrame(0.0, index=idx, columns=[t1, t2])
+        a.rsi_janela = 2
+        return a
+
+    # 1) Compensação cruzada no mesmo mês: PETR4.SA perde -10% (-5k em 50k) e VALE3.SA ganha +10% (+5k em 50k)
+    a_comp = _montar_analista_2(
+        "PETR4.SA",
+        "VALE3.SA",
+        [100.0, 100.0, 100.0, 110.0, 105.0, 90.0, 90.0],
+        [100.0, 100.0, 100.0, 110.0, 105.0, 110.0, 110.0],
+        [100.0, 100.0, 100.0, 100.0, 100.0, 90.0, 90.0],
+        [100.0, 100.0, 100.0, 100.0, 100.0, 110.0, 110.0],
+        moeda_base="BRL",
+    )
+    bt_comp = Backtester(
+        a_comp,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        capital_inicial=100_000.0,
+        aliquota_ir=0.15,
+        isencao_mensal_ir=0.0,
+    )
+    df_comp = bt_comp.executar(min_barras=3)
+    assert np.isclose(df_comp.loc["CARTEIRA (peso igual)", "IR_Pago"], 0.0, atol=1e-9)
+
+    # 2) Isenção mensal global única para ativos BR:
+    # Capital=25_000 -> 12_500 por ativo; ambos sobem +20% (venda total=30_000 > 20_000 -> TRIBUTADO!)
+    a_br = _montar_analista_2(
+        "PETR4.SA",
+        "VALE3.SA",
+        [100.0, 100.0, 100.0, 110.0, 105.0, 120.0, 120.0],
+        [100.0, 100.0, 100.0, 110.0, 105.0, 120.0, 120.0],
+        [100.0, 100.0, 100.0, 100.0, 100.0, 120.0, 120.0],
+        [100.0, 100.0, 100.0, 100.0, 100.0, 120.0, 120.0],
+        moeda_base="BRL",
+    )
+    bt_br = Backtester(
+        a_br,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        capital_inicial=25_000.0,
+        aliquota_ir=0.15,
+        isencao_mensal_ir=20_000.0,
+    )
+    df_br = bt_br.executar(min_barras=3)
+    # Lucro consolidado = 2 * 2_500 = 5_000; vendas = 30_000 > 20_000 => IR = 15% * 5_000 = 750
+    assert np.isclose(df_br.loc["CARTEIRA (peso igual)", "IR_Pago"], 750.0, atol=1e-9)
+
+    # 3) Isenção mensal NÃO se aplica a ativos não-BR (ex.: AAPL, MSFT vendendo total 12_000 <= 20_000):
+    a_us = _montar_analista_2(
+        "AAPL",
+        "MSFT",
+        [100.0, 100.0, 100.0, 110.0, 105.0, 120.0, 120.0],
+        [100.0, 100.0, 100.0, 110.0, 105.0, 120.0, 120.0],
+        [100.0, 100.0, 100.0, 100.0, 100.0, 120.0, 120.0],
+        [100.0, 100.0, 100.0, 100.0, 100.0, 120.0, 120.0],
+        moeda_base="BRL",
+    )
+    bt_us = Backtester(
+        a_us,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        capital_inicial=10_000.0,
+        aliquota_ir=0.15,
+        isencao_mensal_ir=20_000.0,
+    )
+    df_us = bt_us.executar(min_barras=3)
+    # Lucro total = 2_000 (vendas 12_000 <= 20_000, mas ativos US não são isentos!) => IR = 300
+    assert np.isclose(df_us.loc["CARTEIRA (peso igual)", "IR_Pago"], 300.0, atol=1e-9)
+
+    # 4) Cálculo de IR em BRL mesmo quando moeda_base="USD":
+    # USDBRL=5.0 constante; capital=10_000 USD -> 5_000 USD por ativo (= R$ 25_000).
+    # PETR4.SA sobe +20% (venda = 6_000 USD = R$ 30_000 > R$ 20_000 -> NÃO isento!).
+    # AAPL fica flat em USD (5_000 -> 5_000), lucro 0.
+    fx_const = pd.Series(5.0, index=idx)
+    a_usd = _montar_analista_2(
+        "PETR4.SA",
+        "AAPL",
+        [100.0, 100.0, 100.0, 110.0, 105.0, 120.0, 120.0],
+        [100.0, 100.0, 100.0, 110.0, 105.0, 100.0, 100.0],
+        [100.0, 100.0, 100.0, 100.0, 100.0, 120.0, 120.0],
+        [100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0],
+        moeda_base="USD",
+        fx_brl=fx_const,
+    )
+    bt_usd = Backtester(
+        a_usd,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        capital_inicial=10_000.0,
+        aliquota_ir=0.15,
+        isencao_mensal_ir=20_000.0,
+    )
+    df_usd = bt_usd.executar(min_barras=3)
+    # Em USD, venda de 6_000 pareceria <= 20_000, mas em BRL é 30_000 > 20_000!
+    # IR em BRL = 15% * R$ 5_000 = R$ 750 => em USD = $150.00
+    assert np.isclose(df_usd.loc["CARTEIRA (peso igual)", "IR_Pago"], 150.0, atol=1e-9)
+    assert np.isclose(bt_usd.carteira["ir_pago_brl"], 750.0, atol=1e-9)
+
+    # 5) Ganho cambial tributável em BRL com moeda_base="USD":
+    # USDBRL sobe de 5.0 na compra (idx[4]) para 6.0 na venda (idx[5]); AAPL fica flat em USD ($5_000 -> $5_000)
+    # Em BRL: comprou por R$ 25_000 e vendeu por R$ 30_000 => ganho R$ 5_000 => IR BRL = R$ 750 (USD = $125)
+    fx_deprec = pd.Series([5.0, 5.0, 5.0, 5.0, 5.0, 6.0, 6.0], index=idx)
+    a_fx_gain = _montar_analista_2(
+        "PETR4.SA",
+        "AAPL",
+        # PETR4.SA cai em USD de 100 -> 83.3333 (flat em BRL: 500 -> 500 -> lucro BRL = 0!)
+        [100.0, 100.0, 100.0, 110.0, 105.0, 500.0 / 6.0, 500.0 / 6.0],
+        [100.0, 100.0, 100.0, 110.0, 105.0, 100.0, 100.0],
+        [100.0, 100.0, 100.0, 100.0, 100.0, 500.0 / 6.0, 500.0 / 6.0],
+        [100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0],
+        moeda_base="USD",
+        fx_brl=fx_deprec,
+    )
+    bt_fx_gain = Backtester(
+        a_fx_gain,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        capital_inicial=10_000.0,
+        aliquota_ir=0.15,
+        isencao_mensal_ir=0.0,
+    )
+    df_fx_gain = bt_fx_gain.executar(min_barras=3)
+    assert np.isclose(bt_fx_gain.carteira["ir_pago_brl"], 750.0, atol=1e-6)
+    assert np.isclose(df_fx_gain.loc["CARTEIRA (peso igual)", "IR_Pago"], 125.0, atol=1e-6)
+
+
+def test_rf_composta_atraves_de_feriados_nao_comuns_b3_eua():
+    """Passo 2 A2: RF é composta através de feriados não comuns entre B3 e EUA sem perder dias de juros."""
+    idx_uniao = pd.bdate_range("2025-01-02", periods=25)
+    feriado_b3 = idx_uniao[12]
+    dia_pos_b3 = idx_uniao[13]
+    feriado_us = idx_uniao[17]
+    dia_pos_us = idx_uniao[18]
+
+    # Série constante/decrescente garante 100% em caixa (pos=0) -> retorno da estratégia == RF!
+    petr = pd.Series(np.linspace(50.0, 40.0, len(idx_uniao)), index=idx_uniao)
+    aapl = pd.Series(np.linspace(200.0, 180.0, len(idx_uniao)), index=idx_uniao)
+    petr.loc[feriado_b3] = np.nan
+    aapl.loc[feriado_us] = np.nan
+
+    a = AnalistaQuantitativo(["PETR4.SA", "AAPL"], periodo="1y", intervalo="1d", moeda_base="BRL")
+    a.moeda_efetiva = "BRL"
+    a.mercado_de = {"PETR4.SA": "BR", "AAPL": "US"}
+    a.moeda_de = {"PETR4.SA": "BRL", "AAPL": "USD"}
+    a.escala_de = {"PETR4.SA": 1.0, "AAPL": 1.0}
+    a.dados_precos = pd.DataFrame({"PETR4.SA": petr, "AAPL": aapl}, index=idx_uniao)
+    a.dados_abertura = a.dados_precos.copy()
+    a.precos_nativos = a.dados_precos.copy()
+    a.abertura_nativa = a.dados_precos.copy()
+    # Taxa diária conhecida de 0.1% ao dia no calendário unificado
+    a.taxas_livres = pd.DataFrame(0.001, index=idx_uniao, columns=["PETR4.SA", "AAPL"])
+    a.rsi_janela = 2
+
+    bt = Backtester(
+        a,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=2,
+        sma_longa=4,
+        caixa_rende_rf=True,
+        execucao="fechamento",
+    )
+    bt.executar(min_barras=5)
+
+    esperado_2dias = (1.0 + 0.001) ** 2 - 1.0
+    # Na barra imediatamente posterior ao feriado local, a RF deve compor os 2 dias (feriado + pregão)
+    assert np.isclose(bt.resultados["PETR4.SA"]["rf"].loc[dia_pos_b3], esperado_2dias, atol=1e-12)
+    assert np.isclose(bt.resultados["PETR4.SA"]["estrategia"].loc[dia_pos_b3], esperado_2dias, atol=1e-12)
+    assert np.isclose(bt.resultados["AAPL"]["rf"].loc[dia_pos_us], esperado_2dias, atol=1e-12)
+    assert np.isclose(bt.resultados["AAPL"]["estrategia"].loc[dia_pos_us], esperado_2dias, atol=1e-12)
+
+
+def test_backtester_recusa_rf_plano_b_em_historico_longo_com_caixa_rende_rf(monkeypatch, caplog):
+    """Passo 2 M1: rejeita fallback estático ('Plano B') > 5 barras quando caixa_rende_rf=True."""
+    idx = pd.date_range("2024-01-01", periods=30, freq="W-MON")
+    base = np.linspace(100.0, 130.0, len(idx))
+    df_c = pd.DataFrame({"PETR4.SA": base, "^BVSP": base * 1000.0}, index=idx)
+    multi = pd.concat({"Close": df_c, "Open": df_c, "High": df_c, "Low": df_c, "Volume": df_c * 1000.0}, axis=1)
+
+    monkeypatch.setattr("financas.analista.baixar_precos_yahoo", lambda *a, **kw: multi)
+    monkeypatch.setattr("financas.analista.buscar_infos_paralelo", lambda tickers: {"PETR4.SA": {"currency": "BRL"}})
+    monkeypatch.setattr(
+        "financas.analista.taxa_da_moeda",
+        lambda moeda, indice, fim, fator, taxas_manuais=None: (
+            pd.Series(0.002, index=indice),
+            "plano B (CDI atual BCB: 10.50% a.a. constante)",
+            False,
+        ),
+    )
+
+    a = AnalistaQuantitativo(["PETR4.SA"], periodo="1y", intervalo="1wk", moeda_base="BRL", usar_cache=False)
+    with caplog.at_level(logging.WARNING, logger="financas.analista"):
+        a.extrair_dados()
+
+    assert "BRL" in a.rf_fallback
+    assert any("plano b" in rec.message.lower() for rec in caplog.records)
+
+    # Com caixa_rende_rf=True e > 5 barras, o Backtester deve recusar o fallback constante
+    bt_rf = Backtester(a, estrategia="sma", sma_curta=2, sma_longa=5, caixa_rende_rf=True)
+    with pytest.raises(ValueError, match="(?i)plano b|fallback"):
+        bt_rf.executar(min_barras=5)
+
+    # Com caixa_rende_rf=False, o backtest pode executar normalmente
+    bt_sem_rf = Backtester(a, estrategia="sma", sma_curta=2, sma_longa=5, caixa_rende_rf=False)
+    res = bt_sem_rf.executar(min_barras=5)
+    assert "PETR4.SA" in res.index
+
+
+def test_slippage_volume_zero_limite_ffill_5_e_penalidade_sem_volume(caplog):
+    """Passo 2 M2, M3: ffill de volume positivo limitado a 5 barras e penalidade_sem_volume dedicada."""
+    cfg_default = ConfigBacktest()
+    assert np.isclose(cfg_default.penalidade_sem_volume, 0.01, atol=1e-12)
+    with pytest.raises(ValueError):
+        ConfigBacktest(penalidade_sem_volume=-0.01)
+    with pytest.raises(ValueError):
+        ConfigBacktest(penalidade_sem_volume=1.0)
+    with pytest.raises(ValueError):
+        ConfigBacktest(penalidade_sem_volume=float("nan"))
+
+    # 12 barras: volume positivo apenas em idx[2] (=2_000), depois 0.0 em idx[3..11]
+    # ffill(limit=5) cobre idx[3..7] (shift(1) -> idx[4..8]); em idx[9] (> 5 zeros), cai em penalidade_sem_volume!
+    idx = pd.date_range("2025-01-06", periods=12, freq="W-MON")
+    close = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 110.0, 110.0, 105.0, 105.0], index=idx)
+    abert = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 110.0, 100.0], index=idx)
+    vol = pd.Series([0.0, 0.0, 2_000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], index=idx)
+
+    a = _analista_sintetico(close, abert, volume=vol)
+    a.rsi_janela = 2
+
+    # sinal compra em idx[8] (close 110 > 100) -> entrada em idx[9] (6 barras após último volume positivo!)
+    # impacto_volume=0.8 (alto), mas penalidade_sem_volume=0.01 (default) deve limitar a penalidade!
+    bt = Backtester(
+        a,
+        estrategia="sma",
+        custo=0.001,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        slippage_base=0.002,
+        impacto_volume=0.8,
+        penalidade_sem_volume=0.01,
+        capital_inicial=100_000.0,
+    )
+    with caplog.at_level(logging.WARNING, logger="financas.backtester"):
+        res = bt._rodar_ativo("TEST", min_barras=3)
+    assert res is not None
+    assert any(rec.levelno == logging.WARNING for rec in caplog.records)
+    # Taxa aplicada na entrada em idx[9]: custo(0.001) + slippage_base(0.002) + penalidade_sem_volume(0.01) = 0.013
+    esperado_idx9 = (1.0 - 0.013) * (110.0 / 100.0) - 1.0
+    assert np.isclose(res["estrategia"].loc[idx[9]], esperado_idx9, atol=1e-12)
 
 
 @pytest.mark.network

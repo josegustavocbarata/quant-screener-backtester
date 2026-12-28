@@ -213,6 +213,7 @@ class CacheDados:
         *,
         parametros: dict[str, Any] | None = None,
         metadados_extra: dict[str, Any] | None = None,
+        criado_em: datetime | None = None,
     ) -> bool:
         """Persiste DataFrame em Parquet + metadados JSON de forma atómica.
 
@@ -225,8 +226,15 @@ class CacheDados:
         df_norm = normalizar_indice_temporal(df)
         parquet_path, meta_path = self.caminhos(chave)
 
+        if criado_em is None:
+            criado_em_utc = datetime.now(timezone.utc)
+        elif criado_em.tzinfo is None:
+            criado_em_utc = criado_em.replace(tzinfo=timezone.utc)
+        else:
+            criado_em_utc = criado_em.astimezone(timezone.utc)
+
         meta: dict[str, Any] = {
-            "criado_em": datetime.now(timezone.utc).isoformat(),
+            "criado_em": criado_em_utc.isoformat(),
             "parametros": dict(parametros or {}),
             "versao_schema": self.versao_schema,
         }

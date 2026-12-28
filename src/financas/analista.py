@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 import numpy as np
 import pandas as pd
@@ -19,8 +20,10 @@ from financas.cache import (
 from financas.cambio import baixar_cambios, converter_moeda, fator_cambio
 from financas.config import ConfigAnalise
 from financas.dados import (
+    _agora_utc,
     baixar_precos_yahoo,
     buscar_infos_paralelo,
+    descartar_barra_em_aberto,
     extrair_campo,
     tornar_naive,
 )
@@ -40,9 +43,23 @@ from financas.mercados import (
     mercado_por_simbolo,
     normalizar_moeda,
 )
-from financas.taxas import converter_taxa, taxa_da_moeda
+from financas.taxas import compoe_rf_no_indice, converter_taxa, taxa_da_moeda
 
 logger = logging.getLogger(__name__)
+
+_TOL_SYNC_FX_SEGUNDOS = 300.0
+
+
+def _parse_timestamp_utc(valor: Any) -> datetime | None:
+    if not isinstance(valor, str) or not valor.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(valor.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 class AnalistaQuantitativo:
@@ -113,6 +130,11 @@ class AnalistaQuantitativo:
         self.escala_de: dict[str, float] = {}
         self._infos: dict[str, dict] = {}
         self.rf_sem_taxa: list[str] = []
+        self.rf_fallback: list[str] = []
+        self.cambios_usd: dict[str, pd.Series] = {}
+        self.cambios_usd_abertura: dict[str, pd.Series] = {}
+        self.captura_precos_utc: datetime | None = None
+        self.captura_fx_utc: datetime | None = None
 
         self.dados_precos = pd.DataFrame()
         self.dados_abertura = pd.DataFrame()
@@ -235,8 +257,19 @@ class AnalistaQuantitativo:
             return None
         return CacheDados(cache_dir=self.cache_dir, ttl_horas=self.cache_ttl_horas)
 
-    def _obter_precos_brutos(self, simbolos: list[str]) -> pd.DataFrame:
+    def _obter_precos_brutos(
+        self,
+        simbolos: list[str],
+        *,
+        captura_utc: datetime | None = None,
+    ) -> pd.DataFrame:
         """Obtém dados brutos OHLCV usando cache local (quando habilitado)."""
+        agora = captura_utc if captura_utc is not None else _agora_utc()
+        if agora.tzinfo is None:
+            agora = agora.replace(tzinfo=timezone.utc)
+        else:
+            agora = agora.astimezone(timezone.utc)
+
         params = normalizar_payload_chave(
             tickers=simbolos,
             periodo=self.periodo,
@@ -254,25 +287,54 @@ class AnalistaQuantitativo:
         cache = self._criar_cache()
 
         if cache is not None and not self.forcar_atualizacao:
-            em_cache = cache.carregar(chave)
+            em_cache = cache.carregar_com_meta(chave, agora=agora)
             if em_cache is not None:
+                df_cache, meta_cache = em_cache
+                df_cache = descartar_barra_em_aberto(
+                    df_cache, intervalo=self.intervalo, agora_utc=agora
+                )
+                extras = meta_cache.get("extras", {})
+                ts_cache = _parse_timestamp_utc(
+                    extras.get("capturado_em") or meta_cache.get("criado_em")
+                )
+                self.captura_precos_utc = ts_cache or agora
                 logger.info("   Preços OHLCV carregados do cache local (%s).", chave)
-                return em_cache
+                return df_cache
 
         brutos = baixar_precos_yahoo(simbolos, period=self.periodo, interval=self.intervalo)
+        self.captura_precos_utc = agora
         if brutos is not None and not brutos.empty:
             brutos = normalizar_indice_temporal(brutos)
-            precos_check = extrair_campo(brutos, "Close", simbolos).dropna(axis="columns", how="all")
-            todos_presentes = all(s in precos_check.columns for s in simbolos)
-            if cache is not None and todos_presentes:
-                cache.salvar(chave, brutos, parametros=params)
+            brutos = descartar_barra_em_aberto(
+                brutos, intervalo=self.intervalo, agora_utc=agora
+            )
+            if not brutos.empty:
+                precos_check = extrair_campo(brutos, "Close", simbolos).dropna(axis="columns", how="all")
+                todos_presentes = all(s in precos_check.columns for s in simbolos)
+                if cache is not None and todos_presentes:
+                    cache.salvar(
+                        chave,
+                        brutos,
+                        parametros=params,
+                        metadados_extra={"capturado_em": agora.isoformat()},
+                        criado_em=agora,
+                    )
         return brutos
 
     def _obter_cambios_brutos(
         self,
         moedas: set[str],
+        *,
+        captura_utc: datetime | None = None,
+        data_max_precos: pd.Timestamp | None = None,
     ) -> tuple[dict[str, pd.Series], dict[str, pd.Series], list[str]]:
-        """Obtém séries brutas de câmbio via USD usando cache local (quando habilitado)."""
+        """Obtém séries brutas de câmbio via USD sincronizadas ao instante de captura dos preços."""
+        ref_utc = captura_utc if captura_utc is not None else (self.captura_precos_utc or _agora_utc())
+        if ref_utc.tzinfo is None:
+            ref_utc = ref_utc.replace(tzinfo=timezone.utc)
+        else:
+            ref_utc = ref_utc.astimezone(timezone.utc)
+
         moedas_ord = sorted(moedas)
         params = normalizar_payload_chave(
             tickers=moedas_ord,
@@ -291,27 +353,75 @@ class AnalistaQuantitativo:
         cache = self._criar_cache()
 
         if cache is not None and not self.forcar_atualizacao:
-            em_cache = cache.carregar_com_meta(chave)
+            em_cache = cache.carregar_com_meta(chave, agora=ref_utc)
             if em_cache is not None:
                 df_fx, meta_fx = em_cache
                 extras = meta_fx.get("extras", {})
-                moedas_disp = extras.get("moedas_disponiveis", [])
-                usd_c = {
-                    m: df_fx[f"close:{m}"].dropna()
-                    for m in moedas_disp
-                    if f"close:{m}" in df_fx.columns
-                }
-                usd_a = {
-                    m: df_fx[f"open:{m}"].dropna()
-                    for m in moedas_disp
-                    if f"open:{m}" in df_fx.columns
-                }
-                falhas = list(extras.get("falhas", []))
-                if not falhas:
-                    logger.info("   Séries cambiais carregadas do cache local (%s).", chave)
-                    return usd_c, usd_a, falhas
+                ts_fx = _parse_timestamp_utc(
+                    extras.get("capturado_em") or meta_fx.get("criado_em")
+                )
+                dessincronizado = (
+                    ts_fx is None
+                    or abs((ts_fx - ref_utc).total_seconds()) > _TOL_SYNC_FX_SEGUNDOS
+                )
+                if not dessincronizado and data_max_precos is not None and not df_fx.empty:
+                    max_fx = pd.Timestamp(df_fx.index.max()).normalize()
+                    max_p = pd.Timestamp(data_max_precos).normalize()
+                    if max_fx < max_p:
+                        dessincronizado = True
 
-        usd_c, usd_a, falhas = baixar_cambios(moedas_ord, periodo=self.periodo, intervalo=self.intervalo)
+                if dessincronizado:
+                    logger.warning(
+                        "Cache de câmbio dessincronizado com a captura dos preços "
+                        "(FX=%s vs preços=%s); recoletando câmbio sincronizado.",
+                        ts_fx,
+                        ref_utc,
+                    )
+                else:
+                    df_fx = descartar_barra_em_aberto(
+                        df_fx, intervalo=self.intervalo, agora_utc=ref_utc
+                    )
+                    moedas_disp = extras.get("moedas_disponiveis", [])
+                    usd_c = {
+                        m: df_fx[f"close:{m}"].dropna()
+                        for m in moedas_disp
+                        if f"close:{m}" in df_fx.columns
+                    }
+                    usd_a = {
+                        m: df_fx[f"open:{m}"].dropna()
+                        for m in moedas_disp
+                        if f"open:{m}" in df_fx.columns
+                    }
+                    falhas = list(extras.get("falhas", []))
+                    if not falhas:
+                        self.captura_fx_utc = ts_fx or ref_utc
+                        logger.info("   Séries cambiais carregadas do cache local (%s).", chave)
+                        return usd_c, usd_a, falhas
+
+        usd_c_raw, usd_a_raw, falhas = baixar_cambios(
+            moedas_ord,
+            periodo=self.periodo,
+            intervalo=self.intervalo,
+            agora_utc=ref_utc,
+        )
+        usd_c: dict[str, pd.Series] = {}
+        usd_a: dict[str, pd.Series] = {}
+        for m, s in usd_c_raw.items():
+            s_df = descartar_barra_em_aberto(
+                s.to_frame("v"), intervalo=self.intervalo, agora_utc=ref_utc
+            )
+            if data_max_precos is not None and not s_df.empty:
+                s_df = s_df.loc[s_df.index <= data_max_precos]
+            usd_c[m] = s_df["v"]
+        for m, s in usd_a_raw.items():
+            s_df = descartar_barra_em_aberto(
+                s.to_frame("v"), intervalo=self.intervalo, agora_utc=ref_utc
+            )
+            if data_max_precos is not None and not s_df.empty:
+                s_df = s_df.loc[s_df.index <= data_max_precos]
+            usd_a[m] = s_df["v"]
+
+        self.captura_fx_utc = ref_utc
         if cache is not None and usd_c and not falhas:
             colunas: dict[str, pd.Series] = {}
             for m in sorted(usd_c):
@@ -326,7 +436,9 @@ class AnalistaQuantitativo:
                     metadados_extra={
                         "moedas_disponiveis": sorted(usd_c),
                         "falhas": [],
+                        "capturado_em": ref_utc.isoformat(),
                     },
+                    criado_em=ref_utc,
                 )
         return usd_c, usd_a, falhas
 
@@ -399,12 +511,22 @@ class AnalistaQuantitativo:
         indice = self.dados_precos.index
         fim = pd.Timestamp.today().normalize()
         self.rf_sem_taxa = []
+        self.rf_fallback = []
         series: dict[str, pd.Series] = {}
 
         for moeda in sorted({self.moeda_taxa(t) for t in self.tickers}):
             serie, desc, sem_taxa = self._obter_taxa_livre_moeda(moeda, indice, fim)
             if sem_taxa:
                 self.rf_sem_taxa.append(moeda)
+            if "plano b" in desc.lower():
+                self.rf_fallback.append(moeda)
+                if len(indice) > 5:
+                    logger.warning(
+                        "%s: taxa livre de risco usando fallback estático (Plano B) sobre %d barras (> 5); "
+                        "backtests com caixa_rende_rf=True exigem série histórica ou taxas_livres_manuais.",
+                        moeda,
+                        len(indice),
+                    )
             series[moeda] = serie
             serie_ret = serie.iloc[1:] if len(serie) > 1 else serie
             media = (1.0 + serie_ret).prod() ** (self.fator / max(1, len(serie_ret))) - 1.0
@@ -425,8 +547,13 @@ class AnalistaQuantitativo:
             if bench not in benchmarks:
                 benchmarks.append(bench)
 
+        captura_utc = _agora_utc()
+        self.cambios_usd = {}
+        self.cambios_usd_abertura = {}
+        self.captura_fx_utc = None
+
         simbolos = list(dict.fromkeys(self.tickers + benchmarks))
-        brutos = self._obter_precos_brutos(simbolos)
+        brutos = self._obter_precos_brutos(simbolos, captura_utc=captura_utc)
 
         precos = tornar_naive(extrair_campo(brutos, "Close", simbolos)).dropna(axis="columns", how="all")
         abertura = tornar_naive(extrair_campo(brutos, "Open", simbolos))
@@ -489,7 +616,14 @@ class AnalistaQuantitativo:
         if base != "local" and {self.moeda_de[c] for c in tickers_ok + bench_ok} - {base}:
             try:
                 usadas = {self.moeda_de[c] for c in tickers_ok + bench_ok} | {base}
-                usd_c, usd_a, falhas = self._obter_cambios_brutos(usadas)
+                data_max_p = precos.index.max() if not precos.empty else None
+                usd_c, usd_a, falhas = self._obter_cambios_brutos(
+                    usadas,
+                    captura_utc=self.captura_precos_utc,
+                    data_max_precos=data_max_p,
+                )
+                self.cambios_usd = dict(usd_c)
+                self.cambios_usd_abertura = dict(usd_a)
                 if base in falhas:
                     raise ValueError(f"sem câmbio para a moeda base {base}")
                 sem_cambio = [t for t in tickers_ok if self.moeda_de[t] in falhas]
@@ -680,7 +814,14 @@ class AnalistaQuantitativo:
         nativos = self.precos_nativos
         r = self.retornos
 
-        rf = self.taxas_livres.reindex(r.index).ffill().fillna(0.0)[list(r.columns)]
+        rf_cols: dict[str, pd.Series] = {}
+        for col in r.columns:
+            if col in self.taxas_livres.columns:
+                idx_col = precos[col].dropna().index
+                rf_cols[col] = compoe_rf_no_indice(self.taxas_livres[col], idx_col).reindex(r.index)
+            else:
+                rf_cols[col] = pd.Series(0.0, index=r.index, dtype=float)
+        rf = pd.DataFrame(rf_cols, index=r.index)
         excesso = r - rf
         desvio = excesso.std().where(lambda x: x > 1e-12, np.nan)
         sharpe = excesso.mean() / desvio * np.sqrt(self.fator)

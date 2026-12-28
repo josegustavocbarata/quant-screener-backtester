@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Iterable
 
 import pandas as pd
 
-from financas.dados import baixar_precos_yahoo, extrair_campo, tornar_naive
+from financas.dados import baixar_precos_yahoo, descartar_barra_em_aberto, extrair_campo, tornar_naive
 from financas.mercados import PARES_USD
 
 logger = logging.getLogger(__name__)
@@ -17,6 +18,8 @@ def baixar_cambios(
     moedas: Iterable[str],
     periodo: str = "3y",
     intervalo: str = "1wk",
+    *,
+    agora_utc: datetime | None = None,
 ) -> tuple[dict[str, pd.Series], dict[str, pd.Series], list[str]]:
     """Baixa USD por 1 unidade de cada moeda pedida (fechamento e abertura).
 
@@ -36,6 +39,8 @@ def baixar_cambios(
             brutos = baixar_precos_yahoo(simbolos, period=periodo, interval=intervalo)
             fecho = tornar_naive(extrair_campo(brutos, "Close", simbolos))
             abert = tornar_naive(extrair_campo(brutos, "Open", simbolos))
+            fecho = descartar_barra_em_aberto(fecho, intervalo=intervalo, agora_utc=agora_utc)
+            abert = descartar_barra_em_aberto(abert, intervalo=intervalo, agora_utc=agora_utc)
         except Exception as exc:
             logger.warning("Erro ao baixar pares de câmbio %s: %s", simbolos, exc)
             fecho, abert = pd.DataFrame(), pd.DataFrame()

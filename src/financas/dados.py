@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import warnings
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 
 import pandas as pd
 import requests
@@ -55,6 +56,47 @@ def extrair_campo(brutos: pd.DataFrame, campo: str, simbolos: list[str]) -> pd.D
     if isinstance(dados, pd.Series):
         dados = dados.to_frame(simbolos[0])
     return dados
+
+
+def _agora_utc() -> datetime:
+    """Retorna o instante atual em UTC (isolado para facilitar testes determinísticos)."""
+    return datetime.now(timezone.utc)
+
+
+def descartar_barra_em_aberto(
+    df: pd.DataFrame,
+    *,
+    intervalo: str,
+    agora_utc: datetime | None = None,
+) -> pd.DataFrame:
+    """Descarta barras diárias (`1d`) do dia corrente (pregão ainda potencialmente aberto)."""
+    if df is None or df.empty:
+        return df
+    if str(intervalo).strip().lower() != "1d":
+        return df
+
+    agora = agora_utc if agora_utc is not None else _agora_utc()
+    if agora.tzinfo is None:
+        agora = agora.replace(tzinfo=timezone.utc)
+    else:
+        agora = agora.astimezone(timezone.utc)
+    hoje_utc = pd.Timestamp(agora.date())
+
+    dt_idx = pd.DatetimeIndex(df.index)
+    if dt_idx.tz is not None:
+        dt_idx = dt_idx.tz_convert("UTC").tz_localize(None)
+    datas = dt_idx.normalize()
+
+    mask_fechadas = datas < hoje_utc
+    if not bool(mask_fechadas.all()):
+        n_desc = int((~mask_fechadas).sum())
+        logger.info(
+            "Descartando %d barra(s) diária(s) ainda em aberto no dia corrente (%s UTC).",
+            n_desc,
+            hoje_utc.date(),
+        )
+        return df.loc[mask_fechadas].copy()
+    return df
 
 
 def tornar_naive(df: pd.DataFrame) -> pd.DataFrame:

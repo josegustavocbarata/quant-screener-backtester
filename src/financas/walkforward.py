@@ -21,6 +21,7 @@ from financas.config import (
     ConfigWalkForward,
 )
 from financas.estatistica import bootstrap_sharpe
+from financas.taxas import compoe_rf_no_indice
 
 logger = logging.getLogger(__name__)
 
@@ -251,6 +252,10 @@ def _fatiar_analista_ativo(
     sub.sma_curta = analista.sma_curta
     sub.sma_longa = analista.sma_longa
     sub.moeda_efetiva = analista.moeda_efetiva
+    sub.rf_sem_taxa = list(getattr(analista, "rf_sem_taxa", []))
+    sub.rf_fallback = list(getattr(analista, "rf_fallback", []))
+    sub.cambios_usd = dict(getattr(analista, "cambios_usd", {}))
+    sub.cambios_usd_abertura = dict(getattr(analista, "cambios_usd_abertura", {}))
     if ticker in analista.mercado_de:
         sub.mercado_de = {ticker: analista.mercado_de[ticker]}
     if ticker in analista.moeda_de:
@@ -637,7 +642,7 @@ class ValidadorWalkForward:
     ) -> dict[str, Any]:
         """Avalia o fold OOS 100% em caixa (rendendo RF se `caixa_rende_rf=True`)."""
         if self.config_backtest.caixa_rende_rf and not sub_ctx.taxas_livres.empty and ticker in sub_ctx.taxas_livres:
-            rf_ctx = sub_ctx.taxas_livres[ticker].reindex(sub_ctx.dados_precos.index).ffill().fillna(0.0)
+            rf_ctx = compoe_rf_no_indice(sub_ctx.taxas_livres[ticker], sub_ctx.dados_precos.index)
             rf_teste = rf_ctx.reindex(idx_teste).fillna(0.0)
         else:
             rf_teste = pd.Series(0.0, index=idx_teste, dtype=float)

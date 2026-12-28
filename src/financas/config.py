@@ -154,6 +154,7 @@ class ConfigBacktest:
     capital_inicial: float = 100_000.0
     aliquota_ir: float = 0.0
     isencao_mensal_ir: float = 0.0
+    penalidade_sem_volume: float = 0.01
 
     def __post_init__(self) -> None:
         self.estrategia = str(self.estrategia).strip().lower()
@@ -229,6 +230,12 @@ class ConfigBacktest:
         self.isencao_mensal_ir = _validar_float_finito(self.isencao_mensal_ir, "isencao_mensal_ir")
         if self.isencao_mensal_ir < 0.0:
             raise ValueError("`isencao_mensal_ir` deve ser >= 0.")
+
+        self.penalidade_sem_volume = _validar_float_finito(
+            self.penalidade_sem_volume, "penalidade_sem_volume"
+        )
+        if not (0.0 <= self.penalidade_sem_volume < 1.0):
+            raise ValueError("`penalidade_sem_volume` deve satisfazer 0 <= penalidade_sem_volume < 1.")
 
 
 @dataclass

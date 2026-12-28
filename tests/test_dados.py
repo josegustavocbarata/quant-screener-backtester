@@ -100,3 +100,185 @@ def test_fator_cambio_limita_bfill_e_emite_warning(caplog):
     assert fator.iloc[:10].isna().all()
     # As barras dentro do limite de 5 e o período coberto devem estar preenchidos
     assert np.allclose(fator.iloc[10:].values, 5.0, atol=1e-12)
+
+
+def test_acumular_taxa_alinhamento_1wk_1mo_e_atraso_trailing_bcb():
+    """Passo 2 B1, B2: janela exata em 1wk/1mo e propagação da última taxa nos 1-2 dias de atraso final do BCB."""
+    # 1) Semanal (1wk): bar de segunda-feira deve acumular a própria semana [Mon_i, Mon_{i+1})
+    dias_sem = pd.bdate_range("2025-01-06", "2025-01-24")  # 3 semanas completas (5 + 5 + 5 dias úteis)
+    taxas_sem = np.concatenate([np.full(5, 0.001), np.full(5, 0.002), np.full(5, 0.003)])
+    diaria_sem = pd.Series(taxas_sem, index=dias_sem)
+    idx_sem = pd.DatetimeIndex(["2025-01-06", "2025-01-13", "2025-01-20"])
+
+    acum_sem = acumular_taxa(diaria_sem, idx_sem, intervalo="1wk")
+    assert np.isclose(acum_sem.loc["2025-01-06"], (1.0 + 0.001) ** 5 - 1.0, atol=1e-12)
+    assert np.isclose(acum_sem.loc["2025-01-13"], (1.0 + 0.002) ** 5 - 1.0, atol=1e-12)
+    assert np.isclose(acum_sem.loc["2025-01-20"], (1.0 + 0.003) ** 5 - 1.0, atol=1e-12)
+
+    # 2) Mensal (1mo): bar do dia 1º deve acumular os dias úteis do próprio mês
+    dias_jan = pd.bdate_range("2025-01-01", "2025-01-31")
+    dias_fev = pd.bdate_range("2025-02-01", "2025-02-28")
+    dias_mar = pd.bdate_range("2025-03-01", "2025-03-31")
+    diaria_mes = pd.concat(
+        [
+            pd.Series(0.0005, index=dias_jan),
+            pd.Series(0.0010, index=dias_fev),
+            pd.Series(0.0015, index=dias_mar),
+        ]
+    )
+    idx_mes = pd.DatetimeIndex(["2025-01-01", "2025-02-01", "2025-03-01"])
+
+    acum_mes = acumular_taxa(diaria_mes, idx_mes, intervalo="1mo")
+    assert np.isclose(acum_mes.loc["2025-01-01"], (1.0 + 0.0005) ** len(dias_jan) - 1.0, atol=1e-12)
+    assert np.isclose(acum_mes.loc["2025-02-01"], (1.0 + 0.0010) ** len(dias_fev) - 1.0, atol=1e-12)
+    assert np.isclose(acum_mes.loc["2025-03-01"], (1.0 + 0.0015) ** len(dias_mar) - 1.0, atol=1e-12)
+
+    # 3) Atraso trailing do BCB (2 dias úteis faltando no final): propaga última taxa conhecida sem zerar
+    idx_1d = pd.bdate_range("2025-01-06", "2025-01-10")  # 5 dias úteis (Seg..Sex)
+    diaria_lag_1d = pd.Series([0.0004, 0.0004, 0.0005], index=idx_1d[:3])  # falta Qui e Sex (2 dias de atraso)
+    acum_1d = acumular_taxa(diaria_lag_1d, idx_1d, intervalo="1d")
+    assert np.isclose(acum_1d.loc["2025-01-09"], 0.0005, atol=1e-12)
+    assert np.isclose(acum_1d.loc["2025-01-10"], 0.0005, atol=1e-12)
+
+    # Também em 1wk: faltando 2 dias úteis no fim da última semana (Qui e Sex de 2025-01-20)
+    diaria_lag_sem = diaria_sem.iloc[:-2]
+    acum_lag_sem = acumular_taxa(diaria_lag_sem, idx_sem, intervalo="1wk")
+    assert np.isclose(acum_lag_sem.loc["2025-01-20"], (1.0 + 0.003) ** 5 - 1.0, atol=1e-12)
+
+
+def test_descarte_barra_diaria_em_aberto_antes_do_cache(monkeypatch, tmp_path):
+    """Passo 2 M6: barra diária ainda em aberto no dia corrente deve ser descartada antes de gravar no cache."""
+    from datetime import datetime, timezone
+
+    from financas.analista import AnalistaQuantitativo
+    from financas.cache import CacheDados, gerar_chave_cache
+
+    agora_simulado = datetime(2025, 1, 15, 15, 0, tzinfo=timezone.utc)
+    idx_com_aberto = pd.DatetimeIndex(["2025-01-13", "2025-01-14", "2025-01-15"], name="Date")
+    df_c = pd.DataFrame(
+        {"PETR4.SA": [30.0, 31.0, 99.0], "^BVSP": [120_000.0, 121_000.0, 199_000.0]},
+        index=idx_com_aberto,
+    )
+    multi = pd.concat({"Close": df_c, "Open": df_c, "High": df_c, "Low": df_c, "Volume": df_c * 1000.0}, axis=1)
+
+    monkeypatch.setattr("financas.dados._agora_utc", lambda: agora_simulado)
+    monkeypatch.setattr("financas.analista._agora_utc", lambda: agora_simulado)
+    monkeypatch.setattr("financas.analista.baixar_precos_yahoo", lambda *a, **kw: multi)
+    monkeypatch.setattr("financas.analista.buscar_infos_paralelo", lambda tickers: {"PETR4.SA": {"currency": "BRL"}})
+
+    cache_dir = tmp_path / "open_bar_cache"
+    a = AnalistaQuantitativo(
+        ["PETR4.SA"],
+        periodo="1mo",
+        intervalo="1d",
+        moeda_base="BRL",
+        taxas_livres_manuais={"BRL": 10.0},
+        cache_dir=cache_dir,
+    )
+    a.extrair_dados()
+
+    # A barra de 2025-01-15 (dia corrente ainda em aberto) deve ser descartada em memória e no cache
+    assert pd.Timestamp("2025-01-15") not in a.dados_precos.index
+    assert list(a.dados_precos.index) == [pd.Timestamp("2025-01-13"), pd.Timestamp("2025-01-14")]
+
+    chave = gerar_chave_cache(
+        tickers=["PETR4.SA", "^BVSP"],
+        periodo="1mo",
+        intervalo="1d",
+        moeda_base="BRL",
+        tipo_serie="precos",
+    )
+    df_cache = CacheDados(cache_dir=cache_dir).carregar(chave, agora=agora_simulado)
+    assert df_cache is not None
+    assert pd.Timestamp("2025-01-15") not in df_cache.index
+    assert list(df_cache.index) == [pd.Timestamp("2025-01-13"), pd.Timestamp("2025-01-14")]
+
+
+def test_sincronizacao_timestamp_precos_e_cambio_no_cache(monkeypatch, tmp_path, caplog):
+    """Passo 2 M6: preços e câmbio devem compartilhar o instante de captura e recoletar FX se dessincronizado."""
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    from financas.analista import AnalistaQuantitativo
+    from financas.cache import CacheDados, gerar_chave_cache
+
+    idx = pd.DatetimeIndex(["2025-01-10", "2025-01-13", "2025-01-14"], name="Date")
+    df_c = pd.DataFrame(
+        {
+            "AAPL": [200.0, 202.0, 204.0],
+            "PETR4.SA": [30.0, 31.0, 32.0],
+            "^GSPC": [5000.0, 5010.0, 5020.0],
+            "^BVSP": [120000.0, 120500.0, 121000.0],
+        },
+        index=idx,
+    )
+    multi = pd.concat({"Close": df_c, "Open": df_c, "High": df_c, "Low": df_c, "Volume": df_c * 1000.0}, axis=1)
+
+    contadores = {"precos": 0, "fx": 0}
+    fx_val = {"brl": 0.20}
+    relogio = {"agora": datetime(2025, 1, 15, 12, 0, tzinfo=timezone.utc)}
+
+    def fake_precos(*args, **kwargs):
+        contadores["precos"] += 1
+        return multi
+
+    def fake_cambios(moedas, **kwargs):
+        contadores["fx"] += 1
+        s = pd.Series(fx_val["brl"], index=idx)
+        return {"BRL": s}, {"BRL": s}, []
+
+    monkeypatch.setattr("financas.dados._agora_utc", lambda: relogio["agora"])
+    monkeypatch.setattr("financas.analista._agora_utc", lambda: relogio["agora"])
+    monkeypatch.setattr("financas.analista.baixar_precos_yahoo", fake_precos)
+    monkeypatch.setattr("financas.analista.baixar_cambios", fake_cambios)
+    monkeypatch.setattr(
+        "financas.analista.buscar_infos_paralelo",
+        lambda tickers: {"AAPL": {"currency": "USD"}, "PETR4.SA": {"currency": "BRL"}},
+    )
+
+    cache_dir = tmp_path / "sync_fx_cache"
+    a1 = AnalistaQuantitativo(
+        ["AAPL", "PETR4.SA"],
+        periodo="1mo",
+        intervalo="1d",
+        moeda_base="BRL",
+        taxas_livres_manuais={"BRL": 10.0},
+        cache_dir=cache_dir,
+    )
+    a1.extrair_dados()
+    assert contadores == {"precos": 1, "fx": 1}
+    assert a1.captura_precos_utc == a1.captura_fx_utc == relogio["agora"]
+
+    # Envelhece apenas o metadado do cache de FX em 2 horas (ainda dentro do TTL de 24h, mas dessincronizado!)
+    chave_fx = gerar_chave_cache(
+        tickers=["BRL", "USD"],
+        periodo="1mo",
+        intervalo="1d",
+        moeda_base="BRL",
+        tipo_serie="fx",
+    )
+    _, meta_fx_path = CacheDados(cache_dir=cache_dir).caminhos(chave_fx)
+    meta_fx = json.loads(meta_fx_path.read_text(encoding="utf-8"))
+    ts_antigo = (relogio["agora"] - timedelta(hours=2)).isoformat()
+    meta_fx["criado_em"] = ts_antigo
+    if "extras" in meta_fx:
+        meta_fx["extras"]["capturado_em"] = ts_antigo
+    meta_fx_path.write_text(json.dumps(meta_fx), encoding="utf-8")
+
+    fx_val["brl"] = 0.25  # 1 USD = 4.0 BRL no novo FX sincronizado
+    a2 = AnalistaQuantitativo(
+        ["AAPL", "PETR4.SA"],
+        periodo="1mo",
+        intervalo="1d",
+        moeda_base="BRL",
+        taxas_livres_manuais={"BRL": 10.0},
+        cache_dir=cache_dir,
+    )
+    with caplog.at_level(logging.WARNING, logger="financas.analista"):
+        a2.extrair_dados()
+
+    # Preços continuam vindo do cache, mas FX dessincronizado deve ser recoletado e ressincronizado
+    assert contadores["precos"] == 1
+    assert contadores["fx"] == 2
+    assert any("dessincron" in rec.message.lower() or "sincron" in rec.message.lower() for rec in caplog.records)
+    assert np.isclose(a2.dados_precos["AAPL"].iloc[0], 200.0 * 4.0, atol=1e-12)
