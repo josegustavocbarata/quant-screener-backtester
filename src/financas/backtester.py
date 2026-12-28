@@ -480,7 +480,11 @@ class Backtester:
         atr_mult_serie: pd.Series | None = None,
         atr_prev_serie: pd.Series | None = None,
     ) -> dict | None:
-        """Motor bar-a-bar com stops na moeda nativa (sem look-ahead), slippage por liquidez e IR."""
+        """Motor bar-a-bar com stops na moeda nativa (sem look-ahead), slippage por liquidez e IR em BRL.
+
+        A isenção mensal (`isencao_mensal_ir`, em BRL) aplica-se exclusivamente a ativos brasileiros
+        (`.SA`), mantendo consistência com o livro fiscal consolidado da `CARTEIRA (peso igual)`.
+        """
         a = self.a
         base = a.dados_precos[ticker].dropna()
         nativo = a.precos_nativos[ticker].reindex(base.index)
@@ -576,6 +580,8 @@ class Backtester:
         fx_prev = fx_close.shift(1)
         fx_open = (ab_base_raw / ab_nat_raw.replace(0, np.nan)).replace([np.inf, -np.inf], np.nan)
         fx_causal = fx_open.fillna(fx_prev).fillna(1.0)
+        fx_brl_close, fx_brl_open, _ = self._serie_fx_para_brl(ticker, idx)
+        eh_br = ticker.upper().endswith(".SA")
         intra = (base / ab_base - 1.0) if usa_abertura else r.copy()
 
         janela = idx > inicio
@@ -591,8 +597,9 @@ class Backtester:
         preco_entrada_nat = 0.0
         pico_trade = 0.0
         custo_aquisicao = 0.0
+        custo_aquisicao_brl = 0.0
 
-        prejuizo_acumulado = 0.0
+        prejuizo_acumulado_brl = 0.0
         ir_pago_total = 0.0
         vendas_mes: dict[tuple[int, int], float] = {}
         resultado_liquido_mes: dict[tuple[int, int], float] = {}
@@ -617,57 +624,68 @@ class Backtester:
                 avisou_sem_vol = True
             return taxa
 
-        def _liquidar_mes(mes: tuple[int, int]) -> None:
-            nonlocal equity, shares, custo_aquisicao, prejuizo_acumulado, ir_pago_total
+        def _liquidar_mes(mes: tuple[int, int], fx_brl_liq: float) -> None:
+            nonlocal equity, shares, custo_aquisicao, custo_aquisicao_brl
+            nonlocal prejuizo_acumulado_brl, ir_pago_total
             vendas = vendas_mes.pop(mes, 0.0)
             resultado = resultado_liquido_mes.pop(mes, 0.0)
             if self.aliquota_ir <= 0.0 or (vendas == 0.0 and resultado == 0.0):
                 return
 
-            ir_mes = 0.0
+            ir_mes_brl = 0.0
             if resultado < 0.0:
-                prejuizo_acumulado += -resultado
+                prejuizo_acumulado_brl += -resultado
             elif resultado > 0.0:
-                isento = self.isencao_mensal_ir > 0.0 and vendas <= self.isencao_mensal_ir
+                isento = eh_br and self.isencao_mensal_ir > 0.0 and vendas <= self.isencao_mensal_ir
                 if not isento:
-                    compensado = min(prejuizo_acumulado, resultado)
-                    prejuizo_acumulado -= compensado
-                    ir_mes = (resultado - compensado) * self.aliquota_ir
+                    compensado = min(prejuizo_acumulado_brl, resultado)
+                    prejuizo_acumulado_brl -= compensado
+                    ir_mes_brl = (resultado - compensado) * self.aliquota_ir
 
-            ir_cobrado = min(ir_mes, max(0.0, equity))
+            if ir_mes_brl <= 0.0:
+                return
+
+            fx_div = fx_brl_liq if (np.isfinite(fx_brl_liq) and fx_brl_liq > 0.0) else 1.0
+            ir_mes_base = ir_mes_brl / fx_div
+            ir_cobrado = min(ir_mes_base, max(0.0, equity))
             if ir_cobrado > 0.0:
                 if em_posicao and equity > 0.0:
                     fator_pos = (equity - ir_cobrado) / equity
                     shares *= fator_pos
                     custo_aquisicao *= fator_pos
+                    custo_aquisicao_brl *= fator_pos
                 equity -= ir_cobrado
                 ir_pago_total += ir_cobrado
 
-        def _liquidar_meses_anteriores(mes_limite: tuple[int, int]) -> None:
+        def _liquidar_meses_anteriores(mes_limite: tuple[int, int], fx_brl_liq: float) -> None:
             pendentes = sorted(m for m in (set(vendas_mes) | set(resultado_liquido_mes)) if m < mes_limite)
             for mes in pendentes:
-                _liquidar_mes(mes)
+                _liquidar_mes(mes, fx_brl_liq)
 
-        def _liquidar_todos_meses() -> None:
+        def _liquidar_todos_meses(fx_brl_liq: float) -> None:
             pendentes = sorted(set(vendas_mes) | set(resultado_liquido_mes))
             for mes in pendentes:
-                _liquidar_mes(mes)
+                _liquidar_mes(mes, fx_brl_liq)
 
         def _fechar_posicao(
             preco_saida_base: float,
             preco_saida_nat: float,
             vol_barra: float,
             data_saida: pd.Timestamp,
+            fx_brl_saida: float,
         ) -> float:
             valor_bruto = shares * preco_saida_base
             taxa_out = _calcular_taxa(valor_bruto, preco_saida_base, vol_barra)
             valor_liquido = valor_bruto * (1.0 - taxa_out)
 
             if self.aliquota_ir > 0.0:
-                lucro_op = valor_liquido - custo_aquisicao
+                fx_s = fx_brl_saida if (np.isfinite(fx_brl_saida) and fx_brl_saida > 0.0) else 1.0
+                valor_bruto_brl = valor_bruto * fx_s
+                valor_liquido_brl = valor_liquido * fx_s
+                lucro_op_brl = valor_liquido_brl - custo_aquisicao_brl
                 mes = (data_saida.year, data_saida.month)
-                vendas_mes[mes] = vendas_mes.get(mes, 0.0) + valor_bruto
-                resultado_liquido_mes[mes] = resultado_liquido_mes.get(mes, 0.0) + lucro_op
+                vendas_mes[mes] = vendas_mes.get(mes, 0.0) + valor_bruto_brl
+                resultado_liquido_mes[mes] = resultado_liquido_mes.get(mes, 0.0) + lucro_op_brl
 
             if custo_aquisicao > 0.0:
                 ret_trades.append(valor_liquido / custo_aquisicao - 1.0)
@@ -690,6 +708,9 @@ class Backtester:
             min_n = float(min_nat.iloc[k])
             vol_k = float(vol_causal.iloc[k])
             fx_k = float(fx_causal.iloc[k])
+            fx_brl_o_k = float(fx_brl_open.iloc[k])
+            fx_brl_c_k = float(fx_brl_close.iloc[k])
+            fx_brl_c_prev = float(fx_brl_close.iloc[k - 1])
             atr_prev = float(atr_prev_s.iloc[k])
             eq_prev = equity
 
@@ -699,16 +720,17 @@ class Backtester:
             saiu_por_sinal = False
             if em_posicao and sig == 0.0:
                 if usa_abertura:
-                    equity = _fechar_posicao(ab_b, ab_n, vol_k, dt)
+                    equity = _fechar_posicao(ab_b, ab_n, vol_k, dt, fx_brl_o_k)
                 else:
-                    equity = _fechar_posicao(b_prev, n_prev, vol_k, dt_prev)
+                    equity = _fechar_posicao(b_prev, n_prev, vol_k, dt_prev, fx_brl_c_prev)
                 em_posicao = False
                 shares = 0.0
                 custo_aquisicao = 0.0
+                custo_aquisicao_brl = 0.0
                 trocas_vals[j] += 1.0
                 saiu_por_sinal = True
 
-            _liquidar_meses_anteriores(mes_dt)
+            _liquidar_meses_anteriores(mes_dt, fx_brl_o_k)
 
             if saiu_por_sinal:
                 equity *= 1.0 + rf_t
@@ -717,14 +739,18 @@ class Backtester:
                 if not em_posicao and sig == 1.0 and not cooldown:
                     if usa_abertura:
                         taxa_in = _calcular_taxa(equity, ab_b, vol_k)
+                        fx_in = fx_brl_o_k if (np.isfinite(fx_brl_o_k) and fx_brl_o_k > 0.0) else 1.0
                         custo_aquisicao = equity
+                        custo_aquisicao_brl = equity * fx_in
                         shares = (equity * (1.0 - taxa_in)) / ab_b
                         preco_entrada_nat = ab_n
                         pico_trade = ab_n
                         compras_dict[dt] = ab_n
                     else:
                         taxa_in = _calcular_taxa(equity, b_prev, vol_k)
+                        fx_in = fx_brl_c_prev if (np.isfinite(fx_brl_c_prev) and fx_brl_c_prev > 0.0) else 1.0
                         custo_aquisicao = equity
+                        custo_aquisicao_brl = equity * fx_in
                         shares = (equity * (1.0 - taxa_in)) / b_prev
                         preco_entrada_nat = n_prev
                         pico_trade = n_prev
@@ -764,20 +790,22 @@ class Backtester:
 
                     if ab_n <= gatilho:
                         preco_gap_base = ab_b if not np.isnan(ab_b_raw) else ab_n * fx_k
-                        equity = _fechar_posicao(preco_gap_base, ab_n, vol_k, dt)
+                        equity = _fechar_posicao(preco_gap_base, ab_n, vol_k, dt, fx_brl_o_k)
                         em_posicao = False
                         shares = 0.0
                         custo_aquisicao = 0.0
+                        custo_aquisicao_brl = 0.0
                         cooldown = True
                         stops += 1
                         trocas_vals[j] += 1.0
                         equity *= 1.0 + rf_t
                         investido_vals[j] = 0.0
                     elif min_n <= gatilho:
-                        equity = _fechar_posicao(gatilho * fx_k, gatilho, vol_k, dt)
+                        equity = _fechar_posicao(gatilho * fx_k, gatilho, vol_k, dt, fx_brl_o_k)
                         em_posicao = False
                         shares = 0.0
                         custo_aquisicao = 0.0
+                        custo_aquisicao_brl = 0.0
                         cooldown = True
                         stops += 1
                         trocas_vals[j] += 1.0
@@ -790,9 +818,9 @@ class Backtester:
             eh_ultima_barra = k == len(idx) - 1
             prox_mes = (idx[k + 1].year, idx[k + 1].month) if not eh_ultima_barra else None
             if eh_ultima_barra:
-                _liquidar_todos_meses()
+                _liquidar_todos_meses(fx_brl_c_k)
             elif prox_mes != mes_dt and (usa_abertura or not em_posicao):
-                _liquidar_mes(mes_dt)
+                _liquidar_mes(mes_dt, fx_brl_c_k)
 
             ret_est_vals[j] = equity / eq_prev - 1.0 if eq_prev > 0.0 else 0.0
 
@@ -1058,7 +1086,12 @@ class Backtester:
         tickers_cart: list[str],
         inicio_comum: pd.Timestamp,
     ) -> tuple[pd.Series, float, float]:
-        """Simula a carteira multiativo com capital_inicial/N por ativo e livro fiscal mensal consolidado em BRL."""
+        """Simula a carteira multiativo com capital_inicial/N por ativo e livro fiscal mensal consolidado em BRL.
+
+        Por convenção, cada ativo (sleeve) inicia com entrada zerada (`em_posicao=False`) em
+        `inicio_comum`, sem herdar posições abertas nem custo de aquisição anteriores ao início
+        da janela comum da carteira.
+        """
         a = self.a
         n_ativos = len(tickers_cart)
         capital_sleeve = float(self.capital_inicial) / n_ativos
@@ -1448,10 +1481,13 @@ class Backtester:
         Observações
         -----------
         Na linha ``CARTEIRA (peso igual)``, cada um dos N ativos recebe alocação inicial de
-        ``capital_inicial / N`` (evitando inflar ``impacto_volume`` por N). Quando
-        ``aliquota_ir > 0``, a apuração mensal de IR é consolidada no nível da carteira em BRL,
-        com compensação cruzada de prejuízos entre ativos e isenção mensal global única
-        (``isencao_mensal_ir``) aplicada exclusivamente a ativos brasileiros (``.SA``).
+        ``capital_inicial / N`` (evitando inflar ``impacto_volume`` por N) e segue a convenção
+        de entrada zerada em ``inicio_comum`` (cada sleeve inicia fora do mercado na data comum
+        inicial, sem herdar posições abertas anteriores). Quando ``aliquota_ir > 0``, a apuração
+        mensal de IR é consolidada no nível da carteira em BRL, com compensação cruzada de
+        prejuízos entre ativos e isenção mensal global única (``isencao_mensal_ir``, em BRL)
+        aplicada exclusivamente a ativos brasileiros (``.SA``) — mesma restrição aplicada às
+        linhas individuais para manter consistência fiscal.
         """
         self.resultados = {}
         self.carteira = None

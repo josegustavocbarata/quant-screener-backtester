@@ -1,7 +1,7 @@
 # Quant-Screener-Backtester 
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/josegustavocbarata/quant-screener-backtester/blob/main/notebooks/demo.ipynb)
-![CI](https://github.com/josegustavocbarata/quant-screener-backtester/actions/workflows/ci.yml/badge.svg)
+[![CI](https://github.com/josegustavocbarata/quant-screener-backtester/actions/workflows/ci.yml/badge.svg)](https://github.com/josegustavocbarata/quant-screener-backtester/actions/workflows/ci.yml)
 
 
 Screener quantitativo multi-mercado e motor de backtest em Python para ações brasileiras e internacionais. Calcula métricas de risco/retorno ajustadas por câmbio e taxa livre de risco histórica (CDI, T-Bill e FRED) e compara estratégias técnicas (`SMA`, `RSI`, `SMA+RSI`) contra *Buy & Hold* sem *look-ahead bias*.
@@ -66,14 +66,15 @@ Suporte nativo a 24 mercados (EUA, Brasil, Reino Unido, Zona do Euro, Suíça, J
 - **`rsi`:** compra quando `RSI < 30` e vende quando `RSI > 55`.
 - **`sma_rsi`:** compra em recuos (`RSI < 45`) apenas dentro de tendência de alta (`SMA curta > SMA longa`); sai quando `RSI > 65` ou quando perde a tendência.
 - **Execução realista:** sinais gerados no fechamento da barra $t$ são executados na **abertura** da barra $t+1$ (sem *look-ahead*), com custos compostos por operação e remuneração do caixa pela taxa livre de risco histórica do período exato da barra.
+- **Fiscalidade consolidada em BRL:** quando `aliquota_ir > 0`, a linha `CARTEIRA (peso igual)` simula cada ativo com `capital_inicial / N` (entrada zerada em `inicio_comum`) sob livro fiscal mensal consolidado em BRL, com compensação cruzada de prejuízos entre ativos e isenção mensal (`isencao_mensal_ir`, em BRL) restrita exclusivamente a tickers brasileiros (`.SA`), mantendo a mesma restrição de isenção nas linhas individuais.
 
 ## Validação Walk-Forward Out-of-Sample
 
 O módulo `financas.walkforward` (`ValidadorWalkForward`, `ConfigWalkForward`, `ResultadoWalkForward`, `JanelaWalkForward`, `gerar_janelas_walkforward`) executa validação temporal fora da amostra sem *look-ahead bias*:
 
 - **Modos:** janelas deslizantes (`modo="rolling"`) ou expansivas (`modo="anchored"`), com `janela_treino`, `janela_teste` e `passo` (padrão igual a `janela_teste`), garantindo estritamente `fim_treino < inicio_teste` em cada fold.
-- **Otimização e isolamento causal:** em cada fold `k`, a grade de parâmetros (`grade_parametros`, como combinações de `sma_curta`/`sma_longa` ou `rsi_entrada`/`rsi_saida`) é otimizada exclusivamente sobre `[inicio_treino, fim_treino]` segundo `criterio_selecao` (`"sharpe"`, `"retorno_total"`, `"calmar"` ou `"sortino"`), respeitando `min_trades_treino` com desempate determinístico. Os parâmetros vencedores são avaliados em `[inicio_teste, fim_teste]` com estado inicial zerado e *warmup* estritamente causal; folds sem combinações elegíveis ficam em caixa com aviso explícito.
-- **Métricas consolidadas OOS:** constrói a curva de patrimônio out-of-sample encadeada de todos os folds, eficiência walk-forward (`WFE` de retorno e Sharpe anualizados OOS vs. IS), estabilidade/rotatividade dos parâmetros por fold e significância estatística via `bootstrap_sharpe`.
+- **Otimização e isolamento causal:** em cada fold `k`, a grade de parâmetros (`grade_parametros`, como combinações de `sma_curta`/`sma_longa` ou `rsi_entrada`/`rsi_saida`) é otimizada exclusivamente sobre `[inicio_treino, fim_treino]` (subjanela IS comum exigindo `janela_treino - max_warmup >= 20`) segundo `criterio_selecao` (`"sharpe"`, `"retorno_total"`, `"calmar"` ou `"sortino"`), respeitando `min_trades_treino` com desempate determinístico. Os sinais OOS de cada fold usam contexto estritamente causal desde `idx[0]` até `fim_teste` (preservando EWM/estado no modo `rolling`, sem acesso a barras futuras) e são avaliados em **passagem única contínua** sobre a série encadeada — com estado inicial zerado apenas no fold 1, preservando posição aberta, *gaps*, patrimônio e livro fiscal entre folds consecutivos; folds sem combinações elegíveis ficam em caixa com aviso explícito.
+- **Métricas consolidadas OOS:** constrói a curva de patrimônio out-of-sample contínua de todos os folds, eficiência walk-forward (`WFE` de retorno e Sharpe anualizados OOS vs. IS) calculada exclusivamente sobre folds elegíveis com pisos materiais no denominador (`0.01` para retorno anualizado IS e `0.1` para Sharpe IS, sinalizando `wfe_indefinido` abaixo do piso), estabilidade/rotatividade dos parâmetros por fold e significância estatística via `bootstrap_sharpe`.
 
 ```python
 from financas import ConfigBacktest, ConfigWalkForward, ValidadorWalkForward
@@ -81,7 +82,7 @@ from financas import ConfigBacktest, ConfigWalkForward, ValidadorWalkForward
 cfg_bt = ConfigBacktest(estrategia="sma", custo=0.001)
 cfg_wf = ConfigWalkForward(
     modo="rolling",
-    janela_treino=52,
+    janela_treino=60,
     janela_teste=13,
     grade_parametros={"sma_curta": [5, 10, 15], "sma_longa": [20, 30, 40]},
     criterio_selecao="sharpe",

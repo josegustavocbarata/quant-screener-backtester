@@ -1793,3 +1793,28 @@ def test_executar_falha_parcial_de_ticker_e_avaliar_significancia_antes_de_execu
     resumo_2 = wf_tri.executar()
     assert set(resumo_2.index) == {"A", "B", "CARTEIRA (peso igual)"}
     assert wf_tri.carteira_oos is not None
+
+
+def test_validador_walkforward_parametros_default():
+    """M1: ValidadorWalkForward(analista) com parâmetros default (janela_treino=60) instancia e executa."""
+    cfg_default = ConfigWalkForward()
+    assert cfg_default.janela_treino == 60
+    assert cfg_default.janela_teste == 13
+    assert cfg_default.passo == 13
+
+    close, open_s = _serie_oscilatoria(n=120, seed=77)
+    janelas_default = gerar_janelas_walkforward(close.index)
+    assert len(janelas_default) > 0
+    assert janelas_default[0].pos_fim_treino == 60
+
+    a = _analista_sintetico(close, open_s)
+    wf = ValidadorWalkForward(a)
+    assert wf.config_walkforward.janela_treino == 60
+
+    resumo = wf.executar()
+    assert "TEST" in resumo.index
+    res = wf.resultados["TEST"]
+    assert len(res.folds) == len(janelas_default)
+    assert len(res.retornos_oos) == len(janelas_default) * cfg_default.janela_teste
+    assert np.isfinite(res.curva_patrimonio_oos.iloc[-1])
+    assert res.curva_patrimonio_oos.iloc[-1] > 0.0

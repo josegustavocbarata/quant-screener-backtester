@@ -243,7 +243,7 @@ class ConfigWalkForward:
     """Parâmetros validados para validação walk-forward out-of-sample."""
 
     modo: str = "rolling"
-    janela_treino: int = 52
+    janela_treino: int = 60
     janela_teste: int = 13
     passo: int | None = None
     grade_parametros: dict[str, Sequence[Any]] | Sequence[dict[str, Any]] | None = None

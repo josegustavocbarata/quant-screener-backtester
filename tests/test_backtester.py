@@ -358,7 +358,7 @@ def test_ir_compensacao_prejuizo_e_isencao_mensal():
     equity_comp = 100_000.0 * (1.0 + res_comp["estrategia"]).prod()
     assert np.isclose(equity_comp, 104_250.0, atol=1e-9)
 
-    # 2) Isenção mensal: dois trades lucrativos em meses diferentes
+    # 2) Isenção mensal (restrita a ativos BR .SA em BRL): dois trades lucrativos em meses diferentes
     idx_is = pd.to_datetime(
         [
             "2025-01-02",
@@ -374,11 +374,14 @@ def test_ir_compensacao_prejuizo_e_isencao_mensal():
     )
     close_is = pd.Series([100.0, 100.0, 100.0, 110.0, 105.0, 100.0, 125.0, 110.0, 110.0], index=idx_is)
     abert_is = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0, 120.0, 100.0, 100.0, 125.0], index=idx_is)
-    a_is = _analista_sintetico(close_is, abert_is, intervalo="1d")
+    a_is = _analista_sintetico(close_is, abert_is, ticker="PETR4.SA", intervalo="1d")
+    a_is.moeda_efetiva = "BRL"
+    a_is.mercado_de = {"PETR4.SA": "BR"}
+    a_is.moeda_de = {"PETR4.SA": "BRL"}
     a_is.rsi_janela = 2
 
-    # Capital inicial 15_000:
-    # Trade 1 (Jan): 15_000 -> 18_000 (venda 18_000 <= 20_000 => isento, IR = 0)
+    # Capital inicial 15_000 BRL:
+    # Trade 1 (Jan): 15_000 -> 18_000 (venda 18_000 <= 20_000 => isento para .SA, IR = 0)
     # Trade 2 (Fev): 18_000 -> 22_500 (venda 22_500 > 20_000 => lucro 4_500 * 15% = 675)
     bt_is = Backtester(
         a_is,
@@ -392,7 +395,7 @@ def test_ir_compensacao_prejuizo_e_isencao_mensal():
         aliquota_ir=0.15,
         isencao_mensal_ir=20_000.0,
     )
-    res_is = bt_is._rodar_ativo("TEST", min_barras=3)
+    res_is = bt_is._rodar_ativo("PETR4.SA", min_barras=3)
     assert res_is is not None
     assert np.isclose(res_is["ir_pago"], 675.0, atol=1e-9)
     equity_is = 15_000.0 * (1.0 + res_is["estrategia"]).prod()
@@ -1560,3 +1563,86 @@ def test_integracao_rede_yahoo_smoke():
     a.extrair_dados()
     df = a.processar_screener()
     assert "AAPL" in df.index
+
+
+def test_isencao_mensal_ir_restrita_a_sa_em_brl_nas_linhas_individuais():
+    """B2: isencao_mensal_ir só vale para .SA (em BRL) nas linhas individuais e docstrings cobrem inicio_comum."""
+    assert "inicio_comum" in (Backtester.executar.__doc__ or "")
+    assert "inicio_comum" in (Backtester._simular_carteira_consolidada.__doc__ or "")
+
+    idx = pd.to_datetime(
+        [
+            "2025-01-02",
+            "2025-01-03",
+            "2025-01-06",  # inicio
+            "2025-01-07",  # sinal compra (110 > 100)
+            "2025-01-08",  # compra a 100; fecha 105 (< 110 -> pos=0)
+            "2025-01-15",  # vende a 120 (+20%)
+            "2025-01-16",
+        ]
+    )
+    close = pd.Series([100.0, 100.0, 100.0, 110.0, 105.0, 100.0, 100.0], index=idx)
+    abert = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0, 120.0, 100.0], index=idx)
+
+    # 1) Ativo não-.SA (AAPL) em BRL vendendo R$ 12_000 (<= R$ 20_000) NÃO é isento
+    a_us = _analista_sintetico(close, abert, ticker="AAPL", intervalo="1d")
+    a_us.moeda_efetiva = "BRL"
+    a_us.rsi_janela = 2
+    bt_us = Backtester(
+        a_us,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        capital_inicial=10_000.0,
+        aliquota_ir=0.15,
+        isencao_mensal_ir=20_000.0,
+    )
+    res_us = bt_us._rodar_ativo("AAPL", min_barras=3)
+    assert res_us is not None
+    assert np.isclose(res_us["ir_pago"], 300.0, atol=1e-9)
+
+    # 2) Ativo .SA em moeda_base="USD" com USDBRL=5.0:
+    # capital = $5_000 (R$ 25_000) -> venda = $6_000 (R$ 30_000 > R$ 20_000) => TRIBUTADO ($150)
+    a_br_usd = _analista_sintetico(close, abert, ticker="PETR4.SA", intervalo="1d")
+    a_br_usd.moeda_efetiva = "USD"
+    a_br_usd.mercado_de = {"PETR4.SA": "BR"}
+    a_br_usd.moeda_de = {"PETR4.SA": "BRL"}
+    a_br_usd.precos_nativos = a_br_usd.dados_precos * 5.0
+    a_br_usd.abertura_nativa = a_br_usd.dados_abertura * 5.0
+    a_br_usd.rsi_janela = 2
+
+    bt_tributado = Backtester(
+        a_br_usd,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        capital_inicial=5_000.0,
+        aliquota_ir=0.15,
+        isencao_mensal_ir=20_000.0,
+    )
+    res_trib = bt_tributado._rodar_ativo("PETR4.SA", min_barras=3)
+    assert res_trib is not None
+    assert np.isclose(res_trib["ir_pago"], 150.0, atol=1e-9)
+
+    # capital = $3_000 (R$ 15_000) -> venda = $3_600 (R$ 18_000 <= R$ 20_000) => ISENTO ($0)
+    bt_isento = Backtester(
+        a_br_usd,
+        estrategia="sma",
+        custo=0.0,
+        sma_curta=1,
+        sma_longa=2,
+        caixa_rende_rf=False,
+        execucao="abertura",
+        capital_inicial=3_000.0,
+        aliquota_ir=0.15,
+        isencao_mensal_ir=20_000.0,
+    )
+    res_isento = bt_isento._rodar_ativo("PETR4.SA", min_barras=3)
+    assert res_isento is not None
+    assert np.isclose(res_isento["ir_pago"], 0.0, atol=1e-9)

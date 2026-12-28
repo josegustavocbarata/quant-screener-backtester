@@ -77,7 +77,7 @@ def gerar_janelas_walkforward(
     indice: pd.DatetimeIndex,
     *,
     modo: str = "rolling",
-    janela_treino: int = 52,
+    janela_treino: int = 60,
     janela_teste: int = 13,
     passo: int | None = None,
 ) -> list[JanelaWalkForward]:

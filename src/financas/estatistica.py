@@ -114,6 +114,8 @@ def bootstrap_sharpe(
         if pd.api.types.is_bool_dtype(rf.dtype):
             raise ValueError("`rf` não pode conter valores booleanos.")
         if isinstance(retornos, pd.Series):
+            if rf.index.has_duplicates:
+                rf = rf.loc[~rf.index.duplicated(keep="last")]
             if len(retornos) > 0 and len(rf) > 0 and len(retornos.index.intersection(rf.index)) == 0:
                 logger.warning(
                     "bootstrap_sharpe: índice de `rf` é completamente disjunto do índice de `retornos`; "

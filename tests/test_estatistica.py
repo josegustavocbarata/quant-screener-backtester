@@ -452,3 +452,23 @@ def test_bootstrap_sharpe_sequence_generica_indice_desalinhado_rf_bool_e_retorno
         bootstrap_sharpe([[0.01, 0.02], [0.03, -0.01], [0.02, 0.01]], rf=0.0, fator=52, n_amostras=100, seed=42)
     with pytest.raises(ValueError):
         bootstrap_sharpe(np.ones((20, 1)), rf=0.0, fator=52, n_amostras=100, seed=42)
+
+
+def test_bootstrap_sharpe_deduplica_indice_rf_duplicado():
+    """B3: bootstrap_sharpe deduplica rf.index com keep='last' antes de reindex sem levantar ValueError."""
+    idx = pd.date_range("2023-01-02", periods=60, freq="W-MON")
+    rng = np.random.default_rng(909)
+    ret = pd.Series(rng.normal(0.008, 0.018, len(idx)), index=idx)
+
+    # Cria rf com datas duplicadas (valores antigos devem ser descartados em favor do último)
+    idx_dup = idx.append(pd.DatetimeIndex([idx[5], idx[20], idx[40]]))
+    vals_dup = np.concatenate([np.full(len(idx), 0.001), np.array([0.004, 0.005, 0.006])])
+    rf_dup = pd.Series(vals_dup, index=idx_dup)
+    assert rf_dup.index.has_duplicates
+
+    rf_esperado = rf_dup.loc[~rf_dup.index.duplicated(keep="last")]
+    res_dup = bootstrap_sharpe(ret, rf=rf_dup, fator=52, n_amostras=300, seed=42)
+    res_esp = bootstrap_sharpe(ret, rf=rf_esperado, fator=52, n_amostras=300, seed=42)
+
+    assert np.isfinite(res_dup["sharpe_obs"])
+    assert res_dup == res_esp
