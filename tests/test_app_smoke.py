@@ -33,7 +33,7 @@ APP_PATH = RAIZ_REPO / "app.py"
 STREAMLIT_CFG_PATH = RAIZ_REPO / ".streamlit" / "config.toml"
 REQUIREMENTS_PATH = RAIZ_REPO / "requirements.txt"
 PYPROJECT_PATH = RAIZ_REPO / "pyproject.toml"
-KEEPALIVE_WF_PATH = RAIZ_REPO / ".github" / "workflows" / "keep-alive-hf.yml"
+KEEPALIVE_WF_PATH = RAIZ_REPO / ".github" / "workflows" / "keep-alive-streamlit.yml"
 
 
 def _carregar_modulo_app() -> Any:
@@ -506,12 +506,12 @@ def test_main_executa_fluxo_completo_offline_com_stub_streamlit(monkeypatch: pyt
 # ------------------------------------------------------------------
 # 5. Validação dos arquivos de deploy (.streamlit, requirements, workflow)
 # ------------------------------------------------------------------
-def test_streamlit_config_compativel_com_hf_spaces() -> None:
+def test_streamlit_config_compativel_com_streamlit_cloud() -> None:
     assert STREAMLIT_CFG_PATH.is_file()
     cfg = tomllib.loads(STREAMLIT_CFG_PATH.read_text(encoding="utf-8"))
     assert "theme" in cfg
     assert cfg["server"]["headless"] is True
-    assert cfg["server"]["port"] == 7860
+    assert cfg["server"]["port"] == 8501
     assert cfg["server"]["address"] == "0.0.0.0"
     assert cfg["browser"]["gatherUsageStats"] is False
 
@@ -530,11 +530,13 @@ def test_requirements_alinhado_ao_pyproject_e_com_streamlit() -> None:
 
     assert deps_pyproject.issubset(reqs_lower), f"Dependências faltantes: {deps_pyproject - reqs_lower}"
     assert any(r.startswith("streamlit") for r in reqs_lower)
+    assert linhas_req[-1] == ".", "requirements.txt deve incluir `.` ao final para instalar o pacote local `financas`."
     assert not any("==" in r for r in linhas_req), "Evite fixações exatas (==) conflitantes em requirements.txt."
 
 
-def test_workflow_keep_alive_hf_valido_e_com_guarda_url() -> None:
+def test_workflow_keep_alive_streamlit_valido_e_com_guarda_url() -> None:
     assert KEEPALIVE_WF_PATH.is_file()
+    assert not (RAIZ_REPO / ".github" / "workflows" / "keep-alive-hf.yml").exists()
     wf = yaml.safe_load(KEEPALIVE_WF_PATH.read_text(encoding="utf-8"))
     assert isinstance(wf, dict)
     # PyYAML 1.1 pode interpretar a chave `on` como booleano True
@@ -547,6 +549,9 @@ def test_workflow_keep_alive_hf_valido_e_com_guarda_url() -> None:
     assert len(jobs) == 1
     job = next(iter(jobs.values()))
     env = job.get("env", {})
+    assert "STREAMLIT_APP_URL" in env
+    assert "vars.STREAMLIT_APP_URL" in str(env["STREAMLIT_APP_URL"])
+    assert "secrets.STREAMLIT_APP_URL" in str(env["STREAMLIT_APP_URL"])
     assert "HF_SPACE_URL" in env
     assert "vars.HF_SPACE_URL" in str(env["HF_SPACE_URL"])
     assert "secrets.HF_SPACE_URL" in str(env["HF_SPACE_URL"])
@@ -554,6 +559,8 @@ def test_workflow_keep_alive_hf_valido_e_com_guarda_url() -> None:
     passos = job.get("steps", [])
     assert passos
     script = "\n".join(str(p.get("run", "")) for p in passos)
+    assert "STREAMLIT_APP_URL" in script
     assert "HF_SPACE_URL" in script
+    assert script.index("STREAMLIT_APP_URL") < script.index("HF_SPACE_URL")
     assert "exit 0" in script
     assert isinstance(SimpleNamespace(script=script).script, str)

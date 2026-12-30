@@ -1,5 +1,6 @@
 # Quant-Screener-Backtester
 
+[![Streamlit App](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://quant-screener-backtester.streamlit.app)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/josegustavocbarata/quant-screener-backtester/blob/main/notebooks/demo.ipynb)
 [![CI](https://github.com/josegustavocbarata/quant-screener-backtester/actions/workflows/ci.yml/badge.svg)](https://github.com/josegustavocbarata/quant-screener-backtester/actions/workflows/ci.yml)
 
@@ -31,10 +32,34 @@ resumo = bt.executar()
 graficos.gerar_dashboard(analista, exibir=True)
 ```
 
+## Interface web (Streamlit Community Cloud)
+
+A aplicação web interativa (`app.py`) expõe Screener, Backtest e Validação Walk-Forward em uma interface Streamlit publicada no Streamlit Community Cloud:
+
+- **URL pública padrão:** [https://quant-screener-backtester.streamlit.app](https://quant-screener-backtester.streamlit.app) *(caso escolha outro subdomínio no painel do Streamlit Community Cloud, atualize o badge/link deste `README.md` e o valor de `STREAMLIT_APP_URL` nas configurações do GitHub Actions).*
+
+Para executar localmente (porta padrão `8501`, conforme `.streamlit/config.toml`):
+
+```bash
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+Para publicar ou reimplantar no **Streamlit Community Cloud**:
+
+1. Conecte o repositório `josegustavocbarata/quant-screener-backtester` no [share.streamlit.io](https://share.streamlit.io/), selecionando a branch `main`, o arquivo principal `app.py` e Python `3.11` ou `3.12`.
+2. O arquivo `requirements.txt` já inclui `.` ao final para que o instalador (`uv`/`pip`) instale automaticamente o pacote `financas` a partir de `pyproject.toml`, e `.streamlit/config.toml` configura `port = 8501`, `headless = true` e `address = "0.0.0.0"`.
+3. **(Opcional) Keep-alive automático:** o workflow `.github/workflows/keep-alive-streamlit.yml` envia requisições HTTP periódicas ao app; basta definir a variável ou secret `STREAMLIT_APP_URL` em **Settings → Secrets and variables → Actions** com a URL exata `https://<seu-subdominio>.streamlit.app` (se não estiver configurada, o job encerra sem falhar).
+
 ## Estrutura do repositório
 
 ```text
 quant-screener-backtester/
+├── .github/workflows/
+│   ├── ci.yml                  # Lint (Ruff) e testes offline (Pytest)
+│   └── keep-alive-streamlit.yml # Ping periódico opcional para o app no Streamlit Cloud
+├── .streamlit/
+│   └── config.toml             # Tema e servidor Streamlit (porta 8501)
 ├── src/financas/
 │   ├── mercados.py     # Tabelas de mercados, sufixos, pares USD e fontes de RF
 │   ├── config.py       # Dataclasses validadas (ConfigAnalise, ConfigBacktest, ConfigWalkForward), YAML e logging
@@ -56,6 +81,8 @@ quant-screener-backtester/
 │   ├── relatorio_testes.md
 │   └── imagens/
 ├── tests/
+├── app.py              # Interface web Streamlit
+├── requirements.txt    # Dependências de deploy (inclui `.` para instalar `financas`)
 └── pyproject.toml
 ```
 
@@ -129,7 +156,7 @@ O experimento possui limitações práticas: a amostra cobre apenas 10 ativos l�
 Para validar o estilo de código e executar a suíte offline de testes:
 
 ```bash
-ruff check src tests
+ruff check src tests app.py
 pytest -v -m "not network"
 ```
 
