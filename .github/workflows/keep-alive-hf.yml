@@ -1,0 +1,55 @@
+name: Keep-Alive Hugging Face Space
+
+on:
+  schedule:
+    - cron: "0 */12 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: keep-alive-hf
+  cancel-in-progress: true
+
+jobs:
+  ping-space:
+    runs-on: ubuntu-latest
+    env:
+      HF_SPACE_URL: ${{ vars.HF_SPACE_URL || secrets.HF_SPACE_URL }}
+
+    steps:
+      - name: Validar URL e enviar ping ao Space
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          raw_url="${HF_SPACE_URL:-}"
+          url="$(printf '%s' "$raw_url" | tr -d '[:space:]')"
+
+          if [ -z "$url" ]; then
+            echo "::notice::Variável/secret HF_SPACE_URL não configurada; ping ignorado com segurança."
+            exit 0
+          fi
+
+          if [[ ! "$url" =~ ^https?://[^[:space:]]+$ ]]; then
+            echo "::error::HF_SPACE_URL inválida (esperado prefixo http:// ou https://)."
+            exit 1
+          fi
+
+          target_url="${url%/}"
+          http_code="$(
+            curl --silent --show-error --location \
+              --output /dev/null \
+              --write-out "%{http_code}" \
+              --connect-timeout 15 \
+              --max-time 60 \
+              --retry 3 \
+              --retry-delay 10 \
+              "$target_url"
+          )"
+
+          echo "Resposta HTTP do Space: ${http_code}"
+          if [[ ! "$http_code" =~ ^[23][0-9]{2}$ ]]; then
+            echo "::error::Keep-alive falhou com status HTTP ${http_code}."
+            exit 1
+          fi
