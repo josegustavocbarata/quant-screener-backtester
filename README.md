@@ -6,6 +6,11 @@
 
 Screener quantitativo multi-mercado e motor de backtest em Python para ações brasileiras e internacionais. Calcula métricas de risco/retorno ajustadas por câmbio e taxa livre de risco histórica (CDI, T-Bill e FRED) e compara estratégias técnicas (`SMA`, `RSI`, `SMA+RSI`) contra *Buy & Hold* sem *look-ahead bias*.
 
+- **Multi-mercado e câmbio:** suporte a 24 bolsas com conversão cruzada via USD e normalização de subunidades (`GBp` → `GBP`).
+- **Realismo operacional:** execução em $t+1$, corretagem, *slippage* proporcional ao volume, stop ATR causal (`shift(1)`) e livro fiscal mensal em BRL (compensação de prejuízos e isenção de R$ 20 mil para `.SA`).
+- **Validação estatística:** *Walk-Forward* (*rolling* e *anchored*) e *Moving Block Bootstrap* para testar significância do Sharpe fora da amostra.
+- **Engenharia e qualidade:** cache persistente em Parquet com escrita atômica (`pyarrow`), interface interativa em Streamlit, lint com Ruff e suíte automatizada com Pytest no GitHub Actions.
+
 > Aviso: material educacional e de pesquisa quantitativa; não constitui recomendação de compra ou venda de ativos.
 
 ## Instalação e uso rápido
@@ -34,9 +39,9 @@ graficos.gerar_dashboard(analista, exibir=True)
 
 ## Interface web (Streamlit Community Cloud)
 
-A aplicação web interativa (`app.py`) expõe Screener, Backtest e Validação Walk-Forward em uma interface Streamlit publicada no Streamlit Community Cloud:
+A aplicação web interativa (`app.py`) expõe Screener, Backtest e Validação Walk-Forward em tempo real:
 
-- **URL pública padrão:** [https://quant-screener-backtester.streamlit.app](https://quant-screener-backtester.streamlit.app) *(caso escolha outro subdomínio no painel do Streamlit Community Cloud, atualize o badge/link deste `README.md` e o valor de `STREAMLIT_APP_URL` nas configurações do GitHub Actions).*
+- **Demo ao vivo:** [https://quant-screener-backtester.streamlit.app](https://quant-screener-backtester.streamlit.app)
 
 Para executar localmente (porta padrão `8501`, conforme `.streamlit/config.toml`):
 
