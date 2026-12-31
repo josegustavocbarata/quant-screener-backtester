@@ -45,13 +45,14 @@ jobs:
 
           target_url="${url%/}"
           http_code="$(
-            curl --silent --show-error --location \
+            curl --silent --show-error \
               --output /dev/null \
               --write-out "%{http_code}" \
               --connect-timeout 15 \
               --max-time 60 \
               --retry 3 \
               --retry-delay 10 \
+              -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" \
               "$target_url"
           )"
 
